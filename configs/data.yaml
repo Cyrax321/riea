@@ -1,0 +1,52 @@
+# RIA Dataset & License Governance Configuration
+data:
+  commercial_only: true
+  eval_contamination_filter: true
+  deduplication:
+    exact_sha256: true
+    near_dup_minhash: true
+    jaccard_threshold: 0.85
+
+  # Strictly permissive commercial-safe sources
+  commercial_sources:
+    - name: "sentence-transformers/quantized-retrieval-data"
+      license: "apache-2.0"
+      stage: [4]
+    - name: "sentence-transformers/parallel-sentences-opus-100"
+      license: "opus-open"
+      stage: [1]
+    - name: "sentence-transformers/embedding-training-data"
+      license: "mixed-allowlist"
+      allowed_subsets:
+        - "stackexchange"
+        - "codesearchnet"
+        - "nq"
+        - "squad"
+        - "triviaqa"
+        - "specter"
+        - "scidocs"
+      excluded_subsets:
+        - "msmarco"
+        - "quora"
+      stage: [1, 2]
+
+  # Non-commercial sources: NEVER included in commercial release weights
+  academic_only_sources:
+    - name: "sentence-transformers/msmarco"
+      license: "ms-marco-non-commercial"
+    - name: "sentence-transformers/msmarco-hard-negatives"
+      license: "ms-marco-non-commercial"
+    - name: "unicamp-dl/mmarco"
+      license: "ms-marco-non-commercial"
+
+  validation_proxy:
+    name: "sentence-transformers/NanoBEIR-en"
+    license: "apache-2.0"
+
+  hard_negative_mining:
+    method: "topk_percpos"
+    perc_pos_threshold: 0.95
+    num_negatives: 16
+    cross_lingual_ratio: 0.25
+    teacher_models:
+      - "Qwen/Qwen3-Embedding-4B"
