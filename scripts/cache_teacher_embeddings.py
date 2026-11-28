@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import time
 
 import numpy as np
 import torch
@@ -117,6 +118,46 @@ def run_cache(
     return shard_paths
 
 
+def benchmark_teachers(num_passages: int = 500, batch_size: int = 16, max_length: int = 512) -> dict:
+    """Time 500 passages of Qwen3-Embedding-4B (4-bit NF4) vs Qwen3-Embedding-0.6B (FP16)."""
+    passages = [
+        f"Semantic retrieval passage {i}: adaptive token compression preserves salient entities."
+        for i in range(num_passages)
+    ]
+    report = {}
+    configs = [
+        ("Qwen/Qwen3-Embedding-0.6B", False),
+        ("Qwen/Qwen3-Embedding-4B", torch.cuda.is_available()),
+    ]
+    for model_name, use_4bit in configs:
+        t_load0 = time.perf_counter()
+        model, tok = load_teacher(model_name, load_in_4bit=use_4bit)
+        load_s = time.perf_counter() - t_load0
+
+        # Warmup 1 batch
+        _ = encode_sorted_batches(passages[:batch_size], model, tok, batch_size=batch_size, max_length=max_length)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        _ = encode_sorted_batches(passages, model, tok, batch_size=batch_size, max_length=max_length)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elapsed_s = time.perf_counter() - t0
+        sec_per_passage = elapsed_s / float(num_passages)
+        report[model_name] = {
+            "load_in_4bit": use_4bit,
+            "load_time_s": round(load_s, 2),
+            "encode_500_s": round(elapsed_s, 2),
+            "passages_per_sec": round(num_passages / max(1e-6, elapsed_s), 2),
+            "est_100k_hours": round((sec_per_passage * 100_000) / 3600.0, 2),
+            "est_1m_hours": round((sec_per_passage * 1_000_000) / 3600.0, 2),
+        }
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Cache offline teacher embeddings.")
     parser.add_argument("--input", default=None, help="Input JSONL with id/text or query")
@@ -127,7 +168,12 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--dry-run", action="store_true", help="Run synthetic dry-run without GPU/download")
+    parser.add_argument("--benchmark-teacher", action="store_true", help="Time 500 passages of 4B NF4 vs 0.6B FP16")
     args = parser.parse_args()
+
+    if args.benchmark_teacher:
+        print(json.dumps(benchmark_teachers(batch_size=min(args.batch_size, 16)), indent=2))
+        return
 
     if args.dry_run:
         records = [{"id": f"doc_{i}", "text": f"Sample retrieval text {i}"} for i in range(16)]
