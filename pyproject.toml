@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ria-retrieval"
+version = "0.1.0"
+description = "Retrieval Intelligence Agent (RIA): Lightweight, Multilingual, Long-Context Semantic Retrieval Model"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.10"
+authors = [
+    { name = "RIA Research Team" }
+]
+keywords = ["retrieval", "embeddings", "mmbert", "matryoshka", "quantization", "onnx", "multilingual"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: GNU Affero General Public License v3 (AGPLv3)",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.2.0",
+    "transformers>=4.48.0",
+    "safetensors>=0.4.0",
+    "huggingface-hub>=0.25.0",
+    "datasets>=2.18.0",
+    "pyyaml>=6.0",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "scikit-learn>=1.4.0",
+    "tqdm>=4.66.0",
+    "psutil>=5.9.0",
+]
+
+[project.optional-dependencies]
+onnx = [
+    "onnx>=1.16.0",
+    "onnxruntime>=1.18.0",
+]
+eval = [
+    "mteb>=1.14.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.4.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v"
