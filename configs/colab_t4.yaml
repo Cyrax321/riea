@@ -1,0 +1,50 @@
+# Budgeted Configuration for Single NVIDIA T4 (16 GB VRAM, Turing sm_75)
+hardware:
+  gpu: "NVIDIA T4 16GB"
+  precision: "fp16"              # T4 lacks native BF16 Tensor Cores; use FP16 + GradScaler
+  gradient_checkpointing: true
+  attn_implementation: "sdpa"    # FlashAttention-2 requires Ampere+ (sm_80)
+
+model:
+  recommended_variant: "tiny"    # RIA-Tiny-140M (jhu-clsp/mmBERT-small) trains 2.5-3x faster on T4
+  # Set variant: "base" for RIA-Base-307M with smaller batch_size (4) & max_seq_length <= 2048
+  teacher_model: "Qwen/Qwen3-Embedding-0.6B"  # ~1.2 GB FP16 (fits easily on T4 vs 4B)
+  teacher_dim: 1024
+
+budgeted_stages:
+  stage1_alignment:
+    max_samples: 50000
+    max_seq_length: 512
+    batch_size: 16
+    grad_accum_steps: 4          # Effective batch = 64
+    epochs: 1
+    lr: 1.0e-4
+    est_time_min: 45
+
+  stage2_contrastive:
+    max_samples: 50000
+    max_seq_length: 512
+    batch_size: 8
+    grad_accum_steps: 8          # Effective batch = 64
+    num_negatives: 4
+    epochs: 1
+    lr: 3.0e-5
+    est_time_min: 60
+
+  stage3_long_context:
+    max_samples: 10000
+    max_seq_length: 2048         # Safe ceiling on 16GB T4 without FlashAttn-2
+    batch_size: 2
+    grad_accum_steps: 16         # Effective batch = 32
+    epochs: 1
+    lr: 2.0e-5
+    est_time_min: 40
+
+  stage4_mrl_qat:
+    max_samples: 25000
+    max_seq_length: 512
+    batch_size: 8
+    grad_accum_steps: 8
+    epochs: 1
+    lr: 1.0e-5
+    est_time_min: 30
