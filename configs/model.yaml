@@ -1,0 +1,105 @@
+# Riea Family of Retrieval Models Configuration (r1 = Retrieval v1)
+family: "riea"
+generation: "r1"
+active_variant: "riea-r1-small"
+
+model:
+  name: "riea-r1-small"
+  backbone_name_or_path: "jhu-clsp/mmBERT-small"
+  hidden_size: 384
+  num_hidden_layers: 22
+  num_attention_heads: 6
+  intermediate_size: 1152
+  vocab_size: 256000
+  max_position_embeddings: 8192
+  pooling_mode: "salience_hybrid"
+  normalize_embeddings: true
+
+  # Mid-Layer Adaptive Token Compression (ML-ATC with ATRR + SMRA)
+  ml_atc:
+    enabled: true
+    compression_layer: 6
+    min_length_threshold: 128
+    default_compression_ratio: 1.0
+    min_compression_ratio: 0.33
+    preserve_first_k: 2
+    salience_hidden_dim: 128
+
+  # Matryoshka Representation Learning (MRL)
+  matryoshka:
+    enabled: true
+    dims: [384, 256, 128]
+    weights: [1.0, 0.7, 0.5]
+
+  # Dual-Geometry Teacher Projection (training-time only)
+  teacher_projection:
+    enabled: true
+    teacher_dim: 1024
+
+  # Quantization-Aware Training (STE + SDQC)
+  quantization:
+    int8_enabled: true
+    binary_enabled: true
+    int8_weight: 0.5
+    binary_weight: 0.2
+
+variants:
+  nano:
+    name: "riea-r1-nano"
+    status: "future"
+    backbone_name_or_path: "answerdotai/ModernBERT-base"
+    total_params: "33M"
+    active_non_emb_params: "18M"
+    hidden_size: 384
+    num_hidden_layers: 6
+    num_attention_heads: 6
+    intermediate_size: 768
+    vocab_size: 50368
+    max_position_embeddings: 2048
+    compression_layer: 2
+    matryoshka_dims: [384, 256, 128]
+
+  small:
+    name: "riea-r1-small"
+    status: "active"
+    backbone_name_or_path: "jhu-clsp/mmBERT-small"
+    total_params: "140M"
+    active_non_emb_params: "42M"
+    hidden_size: 384
+    num_hidden_layers: 22
+    num_attention_heads: 6
+    intermediate_size: 1152
+    vocab_size: 256000
+    max_position_embeddings: 8192
+    compression_layer: 6
+    matryoshka_dims: [384, 256, 128]
+
+  core:
+    name: "riea-r1-core"
+    status: "planned_flagship"
+    backbone_name_or_path: "jhu-clsp/mmBERT-base"
+    total_params: "307M"
+    active_non_emb_params: "110M"
+    hidden_size: 768
+    num_hidden_layers: 22
+    num_attention_heads: 12
+    intermediate_size: 1152
+    vocab_size: 256000
+    max_position_embeddings: 8192
+    compression_layer: 6
+    matryoshka_dims: [768, 512, 256, 128]
+
+  pro:
+    name: "riea-r1-pro"
+    status: "future"
+    backbone_name_or_path: "EuroBERT/EuroBERT-610m"
+    total_params: "610M"
+    active_non_emb_params: "470M"
+    hidden_size: 1152
+    num_hidden_layers: 26
+    num_attention_heads: 18
+    intermediate_size: 4096
+    vocab_size: 128256
+    max_position_embeddings: 32768
+    compression_layer: 8
+    matryoshka_dims: [1152, 768, 512, 256]
