@@ -32,9 +32,9 @@ def restore_rng_states(states: dict[str, Any] | None) -> None:
     if "numpy" in states:
         np.random.set_state(states["numpy"])
     if "torch" in states:
-        torch.set_rng_state(states["torch"])
+        torch.set_rng_state(states["torch"].cpu().to(torch.uint8))
     if "cuda" in states and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(states["cuda"])
+        torch.cuda.set_rng_state_all([t.cpu().to(torch.uint8) for t in states["cuda"]])
 
 
 def save_checkpoint(
