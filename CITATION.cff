@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use RIA in your research, please cite it as below."
+title: "Retrieval Intelligence Agent (RIA): Lightweight, Multilingual, Long-Context Semantic Retrieval"
+title: "Riea: Multilingual Long-Context Semantic Retrieval Models"
+version: 0.1.0
+date-released: 2026-11-27
+license: Apache-2.0
+license: AGPL-3.0
+authors:
+  - family-names: "RIA Research Team"
+    given-names: "Open Source"
+repository-code: "https://github.com/YOUR_ORGANIZATION/RIA"
