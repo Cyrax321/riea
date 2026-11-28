@@ -239,20 +239,31 @@ def evaluate_subset_modes(
     return results
 
 
-def summarize_across_subsets(per_subset: dict[str, dict]) -> dict[str, dict[str, float]]:
-    """Compute macro-average NDCG@10, Recall@10, MRR@10, and efficiency across subsets."""
-    mode_keys = [k for k in next(iter(per_subset.values())).keys() if k != "_efficiency"]
-    summary: dict[str, dict[str, float]] = {}
+def _macro_for_keys(per_subset: dict[str, dict], subset_keys: list[str], mode_keys: list[str]) -> dict[str, dict[str, float]]:
+    if not subset_keys:
+        return {}
+    out: dict[str, dict[str, float]] = {}
     for mk in mode_keys:
-        summary[mk] = {
-            metric: sum(per_subset[sub][mk][metric] for sub in per_subset) / len(per_subset)
+        out[mk] = {
+            metric: sum(per_subset[sub][mk][metric] for sub in subset_keys) / len(subset_keys)
             for metric in ("ndcg@10", "recall@10", "mrr@10")
         }
-    summary["_efficiency"] = {
-        "mean_p50_ms_per_doc": sum(per_subset[s]["_efficiency"]["p50_ms_per_doc"] for s in per_subset) / len(per_subset),
-        "max_peak_rss_mb": max(per_subset[s]["_efficiency"]["peak_rss_mb"] for s in per_subset),
+    out["_efficiency"] = {
+        "mean_p50_ms_per_doc": sum(per_subset[s]["_efficiency"]["p50_ms_per_doc"] for s in subset_keys) / len(subset_keys),
+        "max_peak_rss_mb": max(per_subset[s]["_efficiency"]["peak_rss_mb"] for s in subset_keys),
     }
-    return summary
+    return out
+
+
+def summarize_across_subsets(per_subset: dict[str, dict]) -> dict[str, dict]:
+    """Compute macro-average across all 13 subsets and zero-shot 12 subsets (excluding NanoNQ)."""
+    mode_keys = [k for k in next(iter(per_subset.values())).keys() if k != "_efficiency"]
+    all_keys = list(per_subset.keys())
+    zeroshot_keys = [k for k in all_keys if k != "NanoNQ"]
+    return {
+        "mean_all_13": _macro_for_keys(per_subset, all_keys, mode_keys),
+        "mean_zeroshot_12": _macro_for_keys(per_subset, zeroshot_keys, mode_keys),
+    }
 
 
 def main() -> None:

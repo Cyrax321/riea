@@ -80,7 +80,7 @@ def main() -> None:
     parser.add_argument(
         "--stage",
         default="stage2_contrastive",
-        choices=["stage1_alignment", "stage2_contrastive", "stage3_long_context", "stage4_mrl_qat"],
+        choices=["stage1_alignment", "stage2_contrastive", "stage3_long_context", "stage4_mrl_qat", "all_pilot"],
     )
     parser.add_argument("--data-dir", default="artifacts/pilot_100k")
     parser.add_argument("--teacher-cache-dir", default=None)
@@ -97,7 +97,8 @@ def main() -> None:
     args = parser.parse_args()
 
     cfg = build_arm_config(args.variant, args.mode, dry_run=args.dry_run)
-    out_dir = Path(args.output_dir) / args.mode
+    arm_dir = "arm_a_vanilla" if args.mode == "vanilla" else "arm_b_riea"
+    out_dir = Path(args.output_dir) / arm_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.dry_run:
@@ -119,36 +120,67 @@ def main() -> None:
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=collator)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collator)
 
-    stage_cfg = StageConfig(
-        stage=args.stage,
-        epochs=1 if args.dry_run else args.epochs,
-        lr=args.lr,
-        grad_accum_steps=1 if args.dry_run else args.grad_accum_steps,
-        use_amp_fp16=not args.dry_run,
-        gradient_checkpointing=not args.dry_run,
-        decorr_weight=0.0 if args.mode == "vanilla" else cfg.decorr_weight,
-        lexical_infonce_weight=0.0 if args.mode == "vanilla" else 0.1,
-        lexical_sparsity_weight=0.0 if args.mode == "vanilla" else cfg.lexical_sparsity_weight,
-    )
+    if args.stage == "all_pilot":
+        if args.mode == "vanilla":
+            stage_plan = [("stage2_contrastive", 3 if args.dry_run else 3 * args.epochs)]
+        else:
+            ep = 1 if args.dry_run else args.epochs
+            stage_plan = [
+                ("stage2_contrastive", ep),
+                ("stage3_long_context", ep),
+                ("stage4_mrl_qat", ep),
+            ]
+    else:
+        stage_plan = [(args.stage, 1 if args.dry_run else args.epochs)]
+
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
-    trainer = RIATrainer(model=model, stage_config=stage_cfg, output_dir=out_dir)
-    train_res = trainer.train(train_loader, val_loader=val_loader, resume_from=args.resume_from)
+    stage_results: list[dict] = []
+    for idx, (stage_name, stage_epochs) in enumerate(stage_plan):
+        stage_cfg = StageConfig(
+            stage=stage_name,
+            epochs=stage_epochs,
+            lr=args.lr,
+            grad_accum_steps=1 if args.dry_run else args.grad_accum_steps,
+            use_amp_fp16=not args.dry_run,
+            gradient_checkpointing=not args.dry_run,
+            decorr_weight=0.0 if args.mode == "vanilla" else cfg.decorr_weight,
+            lexical_infonce_weight=0.0 if args.mode == "vanilla" else 0.1,
+            lexical_sparsity_weight=0.0 if args.mode == "vanilla" else cfg.lexical_sparsity_weight,
+        )
+        trainer = RIATrainer(model=model, stage_config=stage_cfg, output_dir=out_dir)
+        res = trainer.train(
+            train_loader,
+            val_loader=val_loader,
+            resume_from=args.resume_from if idx == 0 else None,
+        )
+        last_hist = res["history"][-1] if res["history"] else {}
+        stage_results.append({
+            "stage": stage_name,
+            "epochs": stage_epochs,
+            "checkpoint_dir": res["checkpoint_dir"],
+            "train_loss": last_hist.get("train_loss"),
+            "val_loss": last_hist.get("val_loss"),
+            "amp_skipped_steps": last_hist.get("amp_skipped_steps", 0),
+            "grad_scale": last_hist.get("grad_scale", 1.0),
+        })
 
     peak_vram_mb = (
         torch.cuda.max_memory_allocated() / (1024.0 * 1024.0) if torch.cuda.is_available() else 0.0
     )
-    last_hist = train_res["history"][-1] if train_res["history"] else {}
+    final_stage = stage_results[-1]
     summary = {
         "mode": args.mode,
         "variant": args.variant,
         "stage": args.stage,
-        "checkpoint_dir": train_res["checkpoint_dir"],
-        "train_loss": last_hist.get("train_loss"),
-        "val_loss": last_hist.get("val_loss"),
-        "amp_skipped_steps": last_hist.get("amp_skipped_steps", 0),
-        "grad_scale": last_hist.get("grad_scale", 1.0),
+        "output_dir": str(out_dir),
+        "stages": stage_results,
+        "checkpoint_dir": final_stage["checkpoint_dir"],
+        "train_loss": final_stage["train_loss"],
+        "val_loss": final_stage["val_loss"],
+        "amp_skipped_steps": sum(s["amp_skipped_steps"] for s in stage_results),
+        "grad_scale": final_stage["grad_scale"],
         "peak_vram_mb": round(peak_vram_mb, 2),
     }
 

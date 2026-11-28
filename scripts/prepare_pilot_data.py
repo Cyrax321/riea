@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from huggingface_hub import hf_hub_download
 import pandas as pd
+from transformers import AutoTokenizer
 
 from ria.data.deduplication import ContaminationAndDedupFilter
 from ria.data.preprocessing import filter_commercial_records
@@ -20,7 +21,7 @@ from scripts.run_nanobeir_sanity import ALL_NANOBEIR_SUBSETS, load_nanobeir_subs
 PILOT_SHARDS = [
     ("squad_pairs.jsonl.gz", "cc-by-sa-4.0"),
     ("NQ-train_pairs.jsonl.gz", "cc-by-sa-3.0"),
-    ("stackexchange_duplicate_questions_title_title.jsonl.gz", "cc-by-sa-4.0"),
+    ("stackexchange_duplicate_questions_title-body_title-body.jsonl.gz", "cc-by-sa-4.0"),
 ]
 
 
@@ -35,11 +36,15 @@ def collect_nanobeir_eval_texts() -> list[str]:
 
 
 def stream_pilot_pairs(limit: int = 100000) -> list[dict]:
-    """Load commercial-safe retrieval pairs from permissive subsets of embedding-training-data."""
+    """Load balanced commercial-safe retrieval pairs from permissive shards."""
     records: list[dict] = []
-    for fname, lic in PILOT_SHARDS:
-        if len(records) >= limit:
+    per_shard = (limit // len(PILOT_SHARDS)) + 1
+    for idx, (fname, lic) in enumerate(PILOT_SHARDS):
+        remaining = limit - len(records)
+        if remaining <= 0:
             break
+        target_for_shard = remaining if idx == len(PILOT_SHARDS) - 1 else min(per_shard, remaining)
+        shard_count = 0
         local_path = hf_hub_download(
             "sentence-transformers/embedding-training-data",
             filename=fname,
@@ -47,7 +52,7 @@ def stream_pilot_pairs(limit: int = 100000) -> list[dict]:
         )
         with gzip.open(local_path, "rt", encoding="utf-8") as f:
             for line in f:
-                if len(records) >= limit:
+                if shard_count >= target_for_shard:
                     break
                 row = json.loads(line)
                 q, p, neg = "", "", None
@@ -73,6 +78,7 @@ def stream_pilot_pairs(limit: int = 100000) -> list[dict]:
                     "license": lic,
                     "source": f"sentence-transformers/embedding-training-data/{fname}",
                 })
+                shard_count += 1
     return records
 
 
@@ -102,6 +108,18 @@ def main() -> None:
     train_df = pd.DataFrame(clean_records[:split_idx])
     val_df = pd.DataFrame(clean_records[split_idx:])
 
+    tok = AutoTokenizer.from_pretrained("jhu-clsp/mmBERT-small")
+    doc_texts = [r["positive"] for r in clean_records]
+    doc_lens: list[int] = []
+    for i in range(0, len(doc_texts), 1024):
+        enc = tok(doc_texts[i : i + 1024], truncation=False, padding=False)
+        doc_lens.extend(len(ids) for ids in enc["input_ids"])
+    doc_lens_sorted = sorted(doc_lens)
+    median_doc_tokens = doc_lens_sorted[len(doc_lens_sorted) // 2] if doc_lens_sorted else 0
+    pct_gt_128 = (
+        100.0 * sum(1 for x in doc_lens if x > 128) / len(doc_lens) if doc_lens else 0.0
+    )
+
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     train_path = out_dir / "train_pairs.parquet"
@@ -111,11 +129,14 @@ def main() -> None:
 
     summary = {
         "source": "sentence-transformers/embedding-training-data",
+        "shards": [s[0] for s in PILOT_SHARDS],
         "raw_fetched": len(raw_records),
         "after_license_filter": len(licensed),
         "after_dedup_and_leakage": len(clean_records),
         "dedup_or_leakage_removed": len(licensed) - len(clean_records),
         "nanobeir_overlap": overlap,
+        "median_doc_tokens": median_doc_tokens,
+        "pct_docs_gt_128_tokens": round(pct_gt_128, 2),
         "train_rows": len(train_df),
         "val_rows": len(val_df),
         "train_path": str(train_path),
