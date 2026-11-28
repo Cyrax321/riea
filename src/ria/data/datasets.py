@@ -71,7 +71,11 @@ def generate_synthetic_retrieval_dataset(
 
 
 class RetrievalDataset(Dataset):
-    """In-memory or JSONL-backed retrieval dataset for Stages 1-4."""
+    """In-memory or JSONL-backed retrieval dataset for Stages 1-4.
+
+    Optionally attaches precomputed teacher embeddings from disk shards
+    (`teacher_cache_dir`) so Stage 1 & 2 training requires zero teacher VRAM.
+    """
 
     def __init__(
         self,
@@ -79,18 +83,30 @@ class RetrievalDataset(Dataset):
         commercial_only: bool = True,
         deduplicate: bool = False,
         eval_texts: list[str] | None = None,
+        teacher_cache_dir: str | Path | None = None,
     ) -> None:
         filtered = filter_commercial_records(records, strict=commercial_only)
         if deduplicate:
             dedup = ContaminationAndDedupFilter(eval_texts=eval_texts or [])
             filtered = dedup.filter_records(filtered, check_near=False)
         self.records = filtered
+        self.teacher_mmap = None
+        if teacher_cache_dir is not None:
+            import numpy as np
+
+            emb_path = Path(teacher_cache_dir) / "teacher_embeddings.npy"
+            if emb_path.exists():
+                self.teacher_mmap = np.load(emb_path, mmap_mode="r")
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        return self.records[idx]
+        item = dict(self.records[idx])
+        if self.teacher_mmap is not None and "teacher_idx" in item and "teacher_query_emb" not in item:
+            t_idx = int(item["teacher_idx"])
+            item["teacher_query_emb"] = self.teacher_mmap[t_idx].astype("float32").tolist()
+        return item
 
     @classmethod
     def from_jsonl(cls, path: str | Path, **kwargs: Any) -> "RetrievalDataset":

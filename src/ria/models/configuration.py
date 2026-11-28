@@ -52,6 +52,11 @@ class RIAConfig:
     # Quantization-Aware Training (STE)
     use_int8_qat: bool = True
     use_binary_qat: bool = True
+    decorr_weight: float = 0.01
+
+    # Hybrid Lexical (Sparse) Head on pre-compression Layer-6 states
+    use_lexical_head: bool = True
+    lexical_sparsity_weight: float = 1.0e-4
 
     def __post_init__(self) -> None:
         if self.projection_dim is None:

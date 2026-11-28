@@ -19,8 +19,8 @@ class EmbeddingAlignmentLoss(nn.Module):
         student_projected: torch.Tensor,
         teacher_embeddings: torch.Tensor,
     ) -> torch.Tensor:
-        s = F.normalize(student_projected, p=2, dim=-1)
-        t = F.normalize(teacher_embeddings, p=2, dim=-1)
+        s = F.normalize(student_projected.float(), p=2, dim=-1)
+        t = F.normalize(teacher_embeddings.float(), p=2, dim=-1)
         cos_loss = (1.0 - (s * t).sum(dim=-1)).mean()
         mse_loss = F.mse_loss(s, t)
         return cos_loss + self.mse_weight * mse_loss
@@ -43,8 +43,8 @@ class ScoreMatrixKLLoss(nn.Module):
         student_scores: torch.Tensor,
         teacher_scores: torch.Tensor,
     ) -> torch.Tensor:
-        """KL(softmax(S_T / tau_T) || softmax(S_S / tau_S)) scaled by tau_S^2."""
-        teacher_probs = F.softmax(teacher_scores / self.teacher_temp, dim=-1)
-        student_log_probs = F.log_softmax(student_scores / self.student_temp, dim=-1)
+        """KL(softmax(S_T / tau_T) || softmax(S_S / tau_S)) scaled by tau_S^2 in FP32."""
+        teacher_probs = F.softmax(teacher_scores.float() / self.teacher_temp, dim=-1)
+        student_log_probs = F.log_softmax(student_scores.float() / self.student_temp, dim=-1)
         kl = F.kl_div(student_log_probs, teacher_probs, reduction="batchmean")
         return kl * (self.student_temp ** 2)

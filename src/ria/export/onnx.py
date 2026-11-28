@@ -13,17 +13,18 @@ from ria.models.ria_model import RIAModel
 
 
 class _ONNXExportWrapper(nn.Module):
-    """Exports RIAModel full-precision (rho=1.0) forward pass cleanly to ONNX."""
+    """Exports RIAModel forward pass cleanly to ONNX at a fixed compression ratio."""
 
-    def __init__(self, model: RIAModel) -> None:
+    def __init__(self, model: RIAModel, compression_ratio: float = 1.0) -> None:
         super().__init__()
         self.model = model
+        self.compression_ratio = compression_ratio
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         return self.model.encode_raw(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            compression_ratio=1.0,
+            compression_ratio=self.compression_ratio,
         )
 
 
@@ -32,12 +33,13 @@ def export_to_onnx(
     output_path: str | Path,
     seq_len: int = 32,
     opset_version: int = 17,
+    compression_ratio: float = 1.0,
 ) -> Path:
     """Export RIAModel to an ONNX graph with dynamic batch and sequence axes."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     model_eval = model.to("cpu").eval()
-    wrapper = _ONNXExportWrapper(model_eval)
+    wrapper = _ONNXExportWrapper(model_eval, compression_ratio=compression_ratio)
 
     dummy_ids = torch.ones((1, seq_len), dtype=torch.long)
     dummy_mask = torch.ones((1, seq_len), dtype=torch.long)
@@ -83,11 +85,14 @@ def verify_onnx_parity(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     atol: float = 1e-3,
+    compression_ratio: float = 1.0,
 ) -> dict[str, float | bool]:
     """Verify ONNX Runtime output matches PyTorch within `atol`."""
     model.to("cpu").eval()
     with torch.no_grad():
-        pt_out = model.encode_raw(input_ids, attention_mask, compression_ratio=1.0).numpy()
+        pt_out = model.encode_raw(
+            input_ids, attention_mask, compression_ratio=compression_ratio
+        ).numpy()
 
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_out = session.run(

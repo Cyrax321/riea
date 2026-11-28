@@ -15,6 +15,7 @@ from ria.models.encoder import RIAEncoder
 from ria.models.pooling import SequencePooling
 from ria.models.projection import EmbeddingProjection
 from ria.modules.dual_geometry import DualGeometryProjector
+from ria.modules.lexical import LexicalHead
 from ria.modules.matryoshka import MatryoshkaHead
 from ria.modules.quantization import QuantizationHead
 
@@ -69,13 +70,25 @@ class RIAModel(nn.Module):
         output_dim: int | None = None,
         precision: str = "fp32",
         return_teacher_proj: bool = False,
+        return_lexical: bool = False,
     ) -> dict[str, Any]:
-        """Forward pass returning embeddings, optional MRL slices, and teacher projection."""
-        base_emb = self.encode_raw(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            compression_ratio=compression_ratio,
-        )
+        """Forward pass returning embeddings, optional MRL slices, lexical weights, and teacher proj."""
+        if return_lexical:
+            hidden_states, eff_mask, lex_weights, lex_l1 = self.encoder(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                compression_ratio=compression_ratio,
+                return_lexical=True,
+            )
+            pooled = self.pooling(hidden_states, eff_mask)
+            base_emb = self.projection(pooled)
+        else:
+            base_emb = self.encode_raw(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                compression_ratio=compression_ratio,
+            )
+            lex_weights, lex_l1 = None, None
 
         if output_dim is not None:
             emb = self.matryoshka.slice_and_normalize(base_emb, output_dim)
@@ -90,6 +103,12 @@ class RIAModel(nn.Module):
         }
         if return_teacher_proj and self.teacher_projector is not None:
             outputs["teacher_projected"] = self.teacher_projector(base_emb)
+        if return_lexical and lex_weights is not None:
+            outputs["lexical_token_weights"] = lex_weights
+            outputs["lexical_l1_loss"] = lex_l1
+            outputs["lexical_weights"] = LexicalHead.aggregate_sparse_dicts(
+                input_ids, lex_weights
+            )
         return outputs
 
     def save_pretrained(self, save_directory: str | Path) -> Path:

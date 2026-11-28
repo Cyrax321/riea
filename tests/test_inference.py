@@ -48,12 +48,18 @@ def test_embedder_and_onnx_parity(tmp_path):
     )
     assert "ndcg@2" in metrics
 
-    # ONNX export + parity check
-    onnx_fp32 = export_to_onnx(model, tmp_path / "model_fp32.onnx", seq_len=16)
+    # ONNX export + parity check at rho=1.0 and rho=0.5
+    onnx_fp32 = export_to_onnx(model, tmp_path / "model_fp32.onnx", seq_len=16, compression_ratio=1.0)
     onnx_int8 = quantize_onnx_dynamic_int8(onnx_fp32, tmp_path / "model_int8.onnx")
     assert onnx_int8.exists()
 
     ids = torch.randint(1, cfg.vocab_size, (2, 20))
     mask = torch.ones((2, 20), dtype=torch.long)
-    parity = verify_onnx_parity(model, onnx_fp32, ids, mask, atol=1e-4)
-    assert parity["within_tolerance"], f"ONNX parity failed: {parity}"
+    parity = verify_onnx_parity(model, onnx_fp32, ids, mask, atol=1e-4, compression_ratio=1.0)
+    assert parity["within_tolerance"], f"ONNX parity (rho=1.0) failed: {parity}"
+
+    onnx_comp = export_to_onnx(model, tmp_path / "model_rho05.onnx", seq_len=24, compression_ratio=0.5)
+    ids_long = torch.randint(1, cfg.vocab_size, (2, 24))
+    mask_long = torch.ones((2, 24), dtype=torch.long)
+    parity_comp = verify_onnx_parity(model, onnx_comp, ids_long, mask_long, atol=1e-4, compression_ratio=0.5)
+    assert parity_comp["within_tolerance"], f"ONNX parity (rho=0.5) failed: {parity_comp}"

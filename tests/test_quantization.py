@@ -32,10 +32,10 @@ def test_int8_and_binary_ste_and_storage():
     assert i8_vals.dtype == torch.int8
     assert scales.shape == (4,)
 
-    loss_fn = MatryoshkaQATLoss(dims=(64, 32, 16), weights=(1.0, 0.8, 0.6))
+    loss_fn = MatryoshkaQATLoss(dims=(64, 32, 16), weights=(1.0, 0.8, 0.6), decorr_weight=0.05)
     p = torch.nn.functional.normalize(torch.randn(4, 64), p=2, dim=-1)
     loss, metrics = loss_fn(x, p)
     assert torch.isfinite(loss)
-    assert "int8_64" in metrics and "bin_64" in metrics
+    assert "int8_64" in metrics and "bin_64" in metrics and "decorr" in metrics
     loss.backward()
     assert x.grad is not None

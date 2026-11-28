@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import random
 from typing import Any
@@ -12,13 +13,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from ria.losses.contrastive import InfoNCELoss
+from ria.losses.contrastive import InfoNCELoss, LexicalInfoNCELoss
 from ria.losses.distillation import EmbeddingAlignmentLoss, ScoreMatrixKLLoss
 from ria.losses.quantization_loss import MatryoshkaQATLoss
 from ria.models.ria_model import RIAModel
 from ria.training.checkpointing import load_checkpoint, save_checkpoint
 from ria.training.optimizer import build_optimizer
 from ria.training.scheduler import build_scheduler
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -44,6 +47,12 @@ class StageConfig:
     int8_weight: float = 0.5
     binary_weight: float = 0.2
     binary_temperature: float = 0.1
+    decorr_weight: float = 0.01
+    lexical_infonce_weight: float = 0.1
+    lexical_sparsity_weight: float = 1.0e-4
+    decorr_weight: float = 0.01
+    lexical_infonce_weight: float = 0.1
+    lexical_sparsity_weight: float = 1.0e-4
 
 
 class RIATrainer:
@@ -71,6 +80,7 @@ class RIATrainer:
 
         self.align_loss = EmbeddingAlignmentLoss(mse_weight=self.cfg.mse_weight)
         self.infonce_loss = InfoNCELoss(temperature=self.cfg.infonce_temperature)
+        self.lexical_infonce_loss = LexicalInfoNCELoss(temperature=0.2)
         self.kl_loss = ScoreMatrixKLLoss(
             student_temp=self.cfg.kl_student_temp,
             teacher_temp=self.cfg.kl_teacher_temp,
@@ -82,6 +92,7 @@ class RIATrainer:
             binary_temperature=self.cfg.binary_temperature,
             int8_weight=self.cfg.int8_weight,
             binary_weight=self.cfg.binary_weight,
+            decorr_weight=self.cfg.decorr_weight,
         )
         self._rng = random.Random(42)
 
@@ -132,25 +143,42 @@ class RIATrainer:
             return loss, {"loss": float(loss.detach().cpu())}
 
         if stage == "stage2_contrastive":
+            use_lex = self.model.config.use_lexical_head and self.cfg.lexical_sparsity_weight > 0.0
             q_out = self.model(
                 batch["query_input_ids"],
                 batch["query_attention_mask"],
                 compression_ratio=1.0,
                 return_teacher_proj=True,
+                return_lexical=use_lex,
             )
             p_out = self.model(
                 batch["pos_input_ids"],
                 batch["pos_attention_mask"],
                 compression_ratio=1.0,
                 return_teacher_proj=True,
+                return_lexical=use_lex,
             )
             n_emb = self._encode_negatives(batch, compression_ratio=1.0)
             loss = self.infonce_loss(q_out["embeddings"], p_out["embeddings"], n_emb)
 
+            if use_lex and "lexical_l1_loss" in q_out:
+                lex_l1 = 0.5 * (q_out["lexical_l1_loss"] + p_out["lexical_l1_loss"])
+                lex_nce = self.lexical_infonce_loss(
+                    batch["query_input_ids"],
+                    q_out["lexical_token_weights"],
+                    batch["pos_input_ids"],
+                    p_out["lexical_token_weights"],
+                )
+                loss = (
+                    loss
+                    + self.cfg.lexical_infonce_weight * lex_nce
+                    + self.cfg.lexical_sparsity_weight * lex_l1
+                )
+
             if "teacher_scores" in batch and n_emb is not None:
                 docs = torch.cat([p_out["embeddings"].unsqueeze(1), n_emb], dim=1)
                 student_scores = torch.bmm(
-                    q_out["embeddings"].unsqueeze(1), docs.transpose(1, 2)
+                    q_out["embeddings"].float().unsqueeze(1), docs.float().transpose(1, 2)
                 ).squeeze(1)
                 loss = loss + self.cfg.kl_weight * self.kl_loss(
                     student_scores, batch["teacher_scores"]
@@ -158,31 +186,80 @@ class RIATrainer:
             return loss, {"loss": float(loss.detach().cpu())}
 
         if stage == "stage3_long_context":
+            # Asymmetric compression: queries stay at rho=1.0; documents use rho ~ U(0.33, 1.0)
             rho = self._rng.uniform(
                 self.cfg.compression_ratio_min, self.cfg.compression_ratio_max
             )
+            use_lex = self.model.config.use_lexical_head and self.cfg.lexical_sparsity_weight > 0.0
             q_full = self.model(
-                batch["query_input_ids"], batch["query_attention_mask"], compression_ratio=1.0
+                batch["query_input_ids"],
+                batch["query_attention_mask"],
+                compression_ratio=1.0,
+                return_lexical=use_lex,
             )
             p_full = self.model(
                 batch["pos_input_ids"], batch["pos_attention_mask"], compression_ratio=1.0
             )
             p_comp = self.model(
-                batch["pos_input_ids"], batch["pos_attention_mask"], compression_ratio=rho
+                batch["pos_input_ids"],
+                batch["pos_attention_mask"],
+                compression_ratio=rho,
+                return_lexical=use_lex,
             )
             n_emb = self._encode_negatives(batch, compression_ratio=rho)
             loss_ret = self.infonce_loss(q_full["embeddings"], p_comp["embeddings"], n_emb)
             loss_id = (
-                1.0 - F.cosine_similarity(p_comp["embeddings"], p_full["embeddings"].detach(), dim=-1)
+                1.0
+                - F.cosine_similarity(
+                    p_comp["embeddings"].float(), p_full["embeddings"].detach().float(), dim=-1
+                )
             ).mean()
             loss = loss_ret + self.cfg.identity_preservation_weight * loss_id
+            if use_lex and "lexical_l1_loss" in q_full:
+                lex_l1 = 0.5 * (q_full["lexical_l1_loss"] + p_comp["lexical_l1_loss"])
+                lex_nce = self.lexical_infonce_loss(
+                    batch["query_input_ids"],
+                    q_full["lexical_token_weights"],
+                    batch["pos_input_ids"],
+                    p_comp["lexical_token_weights"],
+                )
+                loss = (
+                    loss
+                    + self.cfg.lexical_infonce_weight * lex_nce
+                    + self.cfg.lexical_sparsity_weight * lex_l1
+                )
             return loss, {"loss": float(loss.detach().cpu()), "rho": rho}
 
         if stage == "stage4_mrl_qat":
-            q_out = self.model(batch["query_input_ids"], batch["query_attention_mask"], compression_ratio=1.0)
-            p_out = self.model(batch["pos_input_ids"], batch["pos_attention_mask"], compression_ratio=1.0)
+            use_lex = self.model.config.use_lexical_head and self.cfg.lexical_sparsity_weight > 0.0
+            q_out = self.model(
+                batch["query_input_ids"],
+                batch["query_attention_mask"],
+                compression_ratio=1.0,
+                return_lexical=use_lex,
+            )
+            p_out = self.model(
+                batch["pos_input_ids"],
+                batch["pos_attention_mask"],
+                compression_ratio=1.0,
+                return_lexical=use_lex,
+            )
             n_emb = self._encode_negatives(batch, compression_ratio=1.0)
             loss, metrics = self.mrl_qat_loss(q_out["base_embeddings"], p_out["base_embeddings"], n_emb)
+            if use_lex and "lexical_l1_loss" in q_out:
+                lex_l1 = 0.5 * (q_out["lexical_l1_loss"] + p_out["lexical_l1_loss"])
+                lex_nce = self.lexical_infonce_loss(
+                    batch["query_input_ids"],
+                    q_out["lexical_token_weights"],
+                    batch["pos_input_ids"],
+                    p_out["lexical_token_weights"],
+                )
+                loss = (
+                    loss
+                    + self.cfg.lexical_infonce_weight * lex_nce
+                    + self.cfg.lexical_sparsity_weight * lex_l1
+                )
+                metrics["lex_l1"] = float(lex_l1.detach().cpu())
             metrics["loss"] = float(loss.detach().cpu())
             return loss, metrics
 
@@ -236,6 +313,7 @@ class RIATrainer:
                 global_step = int(state.get("global_step", 0))
 
         history: list[dict[str, float]] = []
+        skipped_steps = 0
         self.model.train()
         optimizer.zero_grad()
 
@@ -252,16 +330,29 @@ class RIATrainer:
                 if (step + 1) % self.cfg.grad_accum_steps == 0 or (step + 1) == len(train_loader):
                     self.scaler.unscale_(optimizer)
                     nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip_norm)
+                    prev_scale = self.scaler.get_scale() if self.use_fp16 else 1.0
                     self.scaler.step(optimizer)
                     self.scaler.update()
+                    if self.use_fp16 and self.scaler.get_scale() < prev_scale:
+                        skipped_steps += 1
                     scheduler.step()
                     optimizer.zero_grad()
                     global_step += 1
+                    if global_step % 50 == 0:
+                        logger.info(
+                            "step=%d loss=%.4f grad_scale=%.1f amp_skipped_steps=%d",
+                            global_step,
+                            epoch_losses[-1],
+                            self.scaler.get_scale() if self.use_fp16 else 1.0,
+                            skipped_steps,
+                        )
 
             epoch_summary = {
                 "epoch": epoch + 1,
                 "train_loss": sum(epoch_losses) / max(1, len(epoch_losses)),
                 "global_step": global_step,
+                "amp_skipped_steps": skipped_steps,
+                "grad_scale": float(self.scaler.get_scale() if self.use_fp16 else 1.0),
             }
             if val_loader is not None:
                 epoch_summary.update(self.evaluate(val_loader))

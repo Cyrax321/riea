@@ -30,7 +30,7 @@ class MatryoshkaHead(nn.Module):
             raise ValueError(
                 f"Requested MRL dim {target_dim} exceeds embedding dim {embeddings.size(-1)}"
             )
-        return F.normalize(embeddings[..., :target_dim], p=2, dim=-1)
+        return F.normalize(embeddings[..., :target_dim].float(), p=2, dim=-1)
 
     def forward_all_dims(self, embeddings: torch.Tensor) -> dict[int, torch.Tensor]:
         """Return a mapping {dim: normalized_slice} for all Matryoshka dimensions."""

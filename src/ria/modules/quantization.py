@@ -41,20 +41,18 @@ class _SignSTE(torch.autograd.Function):
 
 
 def quantize_int8_ste(embeddings: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """Per-vector absmax INT8 fake quantization with STE.
-
-    Uses full [-127, 127] dynamic range even on L2-normalized high-dim vectors.
-    """
-    absmax = embeddings.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
+    """Per-vector absmax INT8 fake quantization with STE in FP32 for AMP stability."""
+    emb = embeddings.float()
+    absmax = emb.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
     scale = absmax / 127.0
-    scaled = torch.clamp(embeddings / scale, -127.0, 127.0)
+    scaled = torch.clamp(emb / scale, -127.0, 127.0)
     q = _RoundSTE.apply(scaled) * scale
     return F.normalize(q, p=2, dim=-1)
 
 
 def quantize_binary_ste(embeddings: torch.Tensor) -> torch.Tensor:
-    """1-bit sign quantization with bounded STE, scaled by 1/sqrt(D) for unit norm."""
-    signed = _SignSTE.apply(embeddings)
+    """1-bit sign quantization with bounded STE in FP32, scaled by 1/sqrt(D)."""
+    signed = _SignSTE.apply(embeddings.float())
     dim = embeddings.size(-1)
     return signed / math.sqrt(dim)
 

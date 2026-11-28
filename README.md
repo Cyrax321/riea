@@ -1,26 +1,39 @@
 # Riea: Multilingual Long-Context Semantic Retrieval Models
 
+**Riea** is an open-weight, CPU-first, multilingual, long-context semantic retrieval model family initialized from `jhu-clsp/mmBERT` (MIT License) and released under **Apache 2.0**.
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.2+-ee4c2c.svg)](https://pytorch.org/)
 
+## Model Family Lineup
 **Riea (`r1`)** is a family of open-weight, CPU-first, multilingual, long-context semantic retrieval models built on modernized bidirectional encoders (`jhu-clsp/mmBERT`). Designed for high-throughput vector search and edge deployment, `riea-r1` pairs **Mid-Layer Adaptive Token Compression** with **Salience-Weighted Pooling**, **Dual-Geometry Distillation**, and **Self-Distilled Matryoshka Quantization-Aware Training**.
 
+| Variant | Status | Backbone | Total / Active Params | Context | MRL Dimensions | Target Use |
 ---
 
 ## 1. Model Family Specification (`riea-r1`)
 
 | Model | Status | Backbone | Total / Active Params | Context | Matryoshka Dims | Target Deployment |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`riea-r1-nano`** | Future | Pruned 6L ModernBERT | 33M / 18M | 2,048 | 384 / 256 / 128 | Browser / Mobile / Ultra-low latency |
+| **`riea-r1-small`** | **Active** | `jhu-clsp/mmBERT-small` | 140M / 42M | 8,192 | 384 / 256 / 128 | Colab T4 / Edge / Serverless |
+| **`riea-r1-core`** | Planned Flagship | `jhu-clsp/mmBERT-base` | 307M / 110M | 8,192 | 768 / 512 / 256 / 128 | Flagship CPU-first multilingual |
+| **`riea-r1-pro`** | Future | `EuroBERT/EuroBERT-610m` | 610M / 470M | 32,768 | 1152 / 768 / 512 / 256 | Server / Enterprise RAG |
 | **`riea-r1-nano`** | Future | Pruned 6L ModernBERT | 33M / 18M | 2,048 | `384 / 256 / 128` | Browser / Mobile |
 | **`riea-r1-small`** | **Active** | `jhu-clsp/mmBERT-small` | 140M / 42M | 8,192 | `384 / 256 / 128` | **Colab T4 / Edge / Serverless** |
 | **`riea-r1-core`** | Planned Flagship | `jhu-clsp/mmBERT-base` | 307M / 110M | 8,192 | `768 / 512 / 256 / 128` | CPU-first Multilingual RAG |
 | **`riea-r1-pro`** | Future | `EuroBERT/EuroBERT-610m` | 610M / 470M | 32,768 | `1152 / 768 / 512 / 256` | Server / Enterprise RAG |
 
+## Key Innovations
 ---
 
+1. **Mid-Layer Adaptive Token Compression (ML-ATC):** Salience-preserving token compression after layer 6 (`0..5` full bidirectional context, `6..21` compressed sequence) with configurable compression ratio $\rho \in [0.33, 1.0]$ and an identity bypass at $\rho = 1.0$.
+2. **Dual-Geometry Knowledge Distillation:** Joint embedding-space alignment (`1 - cos + MSE`) and query-document similarity-matrix KL divergence.
+3. **Joint Matryoshka & STE Quantization-Aware Training (MRL-STE-QAT):** Nested `{768, 512, 256, 128}` dimensions with decoupled per-vector absmax INT8-STE and 1-bit Binary-STE training.
+4. **Positive-Aware Cross-Lingual Hard-Negative Mining (`TopK-PercPos`):** Filters false negatives above $0.95 \cdot s(q, d^+)$ and enforces strict commercial-safe dataset governance (excluding MS MARCO from release weights).
 ## 2. Architecture & Research Contributions
 
+## Installation
 ### A. Anchor-Token Residual Routing & Soft-Merge Absorption (`ATRR + SMRA`)
 Placed after layer $k = 6$ (following two full global-attention layers in the 22-layer alternating local-global ModernBERT encoder), `ML-ATC` compresses sequences of length $L > L_{\text{th}}$ to $L' = \lceil \rho \cdot L \rceil$ for $\rho \in [0.33, 1.0]$:
 
@@ -28,7 +41,7 @@ Placed after layer $k = 6$ (following two full global-attention layers in the 22
    $$s_i = \text{MLP}_{\text{sal}}(h_i) + \lambda_s \frac{\|h_i - \bar{h}_i^{\text{local}}\|_2 + 0.1\|h_i\|_2}{\max_{j \in \mathcal{V}} \left(\|h_j - \bar{h}_j^{\text{local}}\|_2 + 0.1\|h_j\|_2\right)}$$
    where $\bar{h}_i^{\text{local}}$ is masked 3-token local context. Prefix tokens ($i < k_{\text{prefix}}$) are protected; $\mathcal{I} = \text{sort}(\text{TopK}(s, L'))$ preserves original RoPE positions.
 
-2. **Soft-Merge Residual Absorption (`SMRA`):** Retained anchor states $H_{\mathcal{I}}$ absorb semantic context from dropped valid tokens $\mathcal{D} = \mathcal{V} \setminus \mathcal{I}$ via scaled dot-product cross-attention before layers 7 through 22:
+2. **Soft-Merge Residual Absorption (`SMRA`):** Retained anchor states $H_{\mathcal{I}}$ absorb semantic context from dropped valid tokens $\mathcal{D} = \mathcal{V} \setminus \mathcal{I}$ via scaled dot-product cross-attention before layers $7\text{--}22$:
    $$H' = H_{\mathcal{I}} + \alpha_{\text{abs}} \cdot \text{softmax}\!\left(\frac{H_{\mathcal{I}} H_{\mathcal{D}}^\top}{\sqrt{d}}\right) W_{\text{abs}} H_{\mathcal{D}}$$
    When $\rho = 1.0$, compression executes a zero-overhead identity bypass.
 
@@ -80,14 +93,25 @@ Evaluated on a 32-query / 64-doc controlled synthetic retrieval benchmark (`RIAC
 
 ### Installation
 ```bash
+uv venv .venv
+source .venv/bin/activate
 uv venv .venv && source .venv/bin/activate
 uv pip install -e ".[onnx,dev]"
 ```
+
+## Quickstart
 
 ### Inference API
 ```python
 from ria import RIAEmbedder
 
+model = RIAEmbedder.from_pretrained("YOUR_ORGANIZATION/RIA-Base-307M")
+query_vector = model.encode_query("How does semantic retrieval work?")
+document_vectors = model.encode_documents([
+    "Semantic retrieval uses vector representations.",
+    "Neural networks can learn contextual embeddings."
+])
+scores = model.similarity(query_vector, document_vectors)
 model = RIAEmbedder.from_pretrained("YOUR_ORGANIZATION/riea-r1-small")
 q_vec = model.encode_query("How does adaptive token compression work?", output_dim=256)
 d_vecs = model.encode_documents(
@@ -99,8 +123,15 @@ d_vecs = model.encode_documents(
 scores = model.similarity(q_vec, d_vecs)
 ```
 
+## Training Pipeline (Stages 1–4)
+
 ### Budgeted Colab T4 (16 GB VRAM) Training
 ```bash
+# Run miniature synthetic 4-stage validation locally
+python scripts/train.py --stage stage1_alignment --mini-synthetic
+python scripts/train.py --stage stage2_contrastive --mini-synthetic
+python scripts/train.py --stage stage3_long_context --mini-synthetic
+python scripts/train.py --stage stage4_mrl_qat --mini-synthetic
 python scripts/run_colab_t4.py \
   --variant small \
   --stage stage2_contrastive \
@@ -108,14 +139,19 @@ python scripts/run_colab_t4.py \
   --output-dir /content/drive/MyDrive/riea_checkpoints
 ```
 
+## Evaluation, Benchmarking & Export
+
 ### Verification & Benchmarking
 ```bash
 pytest
 python scripts/benchmark.py --seq-len 128 --iterations 15
+python examples/basic_retrieval.py
 ```
 
+## Documentation
 ---
 
+- [Research Audit](research/research_audit.md)
 ## 6. Research Documentation
 
 - [Research & Blueprint Audit](research/research_audit.md)
@@ -132,9 +168,9 @@ This repository is licensed under the **GNU Affero General Public License v3.0 (
 
 ```bibtex
 @software{riea2026,
-  title   = {Riea: Multilingual Long-Context Semantic Retrieval Models},
-  author  = {Riea Research Team},
-  year    = {2026},
+  title  = {Riea: Multilingual Long-Context Semantic Retrieval Models},
+  author = {Riea Research Team},
+  year   = {2026},
   license = {AGPL-3.0}
 }
 ```

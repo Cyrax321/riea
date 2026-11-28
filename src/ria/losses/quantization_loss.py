@@ -1,5 +1,5 @@
 """Joint Matryoshka + Quantization-Aware Training (MRL-STE-QAT) loss
-with Self-Distilled Quantization Consistency (SDQC).
+with Self-Distilled Quantization Consistency (SDQC) and Bit-Decorrelation.
 """
 
 from __future__ import annotations
@@ -15,8 +15,20 @@ from ria.modules.matryoshka import MatryoshkaHead
 from ria.modules.quantization import quantize_binary_ste, quantize_int8_ste
 
 
+def bit_decorrelation_loss(embeddings: torch.Tensor) -> torch.Tensor:
+    """Off-diagonal covariance penalty (VICReg-style) normalized by D*(D-1) in FP32."""
+    z = embeddings.float()
+    bsz, dim = z.shape
+    if bsz <= 1 or dim <= 1:
+        return z.new_zeros(())
+    z = z - z.mean(dim=0, keepdim=True)
+    cov = (z.T @ z) / float(bsz - 1)
+    off_diag = cov - torch.diag(torch.diag(cov))
+    return (off_diag ** 2).sum() / float(dim * (dim - 1))
+
+
 class MatryoshkaQATLoss(nn.Module):
-    """Computes weighted InfoNCE + SDQC across MRL dims and FP32 / INT8-STE / Binary-STE."""
+    """Computes weighted InfoNCE + SDQC + Bit-Decorrelation across MRL dims and precisions."""
 
     def __init__(
         self,
@@ -27,6 +39,7 @@ class MatryoshkaQATLoss(nn.Module):
         int8_weight: float = 0.5,
         binary_weight: float = 0.2,
         consistency_weight: float = 0.25,
+        decorr_weight: float = 0.01,
     ) -> None:
         super().__init__()
         self.mrl = MatryoshkaHead(dims=dims, weights=weights)
@@ -35,6 +48,7 @@ class MatryoshkaQATLoss(nn.Module):
         self.int8_weight = int8_weight
         self.binary_weight = binary_weight
         self.consistency_weight = consistency_weight
+        self.decorr_weight = decorr_weight
 
     def forward(
         self,
@@ -42,17 +56,22 @@ class MatryoshkaQATLoss(nn.Module):
         positives: torch.Tensor,
         negatives: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        total = queries.new_zeros(())
+        q_fp = queries.float()
+        p_fp = positives.float()
+        n_fp = negatives.float() if negatives is not None else None
+
+        total = q_fp.new_zeros(())
         metrics: dict[str, float] = {}
 
+        if self.decorr_weight > 0.0:
+            l_decorr = 0.5 * (bit_decorrelation_loss(q_fp) + bit_decorrelation_loss(p_fp))
+            total = total + self.decorr_weight * l_decorr
+            metrics["decorr"] = float(l_decorr.detach().cpu())
+
         for dim, w in zip(self.mrl.dims, self.mrl.weights):
-            q_d = self.mrl.slice_and_normalize(queries, dim)
-            p_d = self.mrl.slice_and_normalize(positives, dim)
-            n_d = (
-                self.mrl.slice_and_normalize(negatives, dim)
-                if negatives is not None
-                else None
-            )
+            q_d = self.mrl.slice_and_normalize(q_fp, dim)
+            p_d = self.mrl.slice_and_normalize(p_fp, dim)
+            n_d = self.mrl.slice_and_normalize(n_fp, dim) if n_fp is not None else None
 
             loss_fp = self.fp_loss(q_d, p_d, n_d)
             dim_loss = loss_fp

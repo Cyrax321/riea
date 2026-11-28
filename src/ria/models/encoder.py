@@ -11,6 +11,7 @@ from transformers import AutoModel, ModernBertConfig, ModernBertModel
 
 from ria.models.configuration import RIAConfig
 from ria.modules.adaptive_compression import MidLayerAdaptiveTokenCompression
+from ria.modules.lexical import LexicalHead
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,17 @@ class RIAEncoder(nn.Module):
         else:
             self.ml_atc = None
 
+        if config.use_lexical_head:
+            pad_id = getattr(self.backbone.config, "pad_token_id", 0) or 0
+            bos_id = getattr(self.backbone.config, "bos_token_id", 1) or 1
+            eos_id = getattr(self.backbone.config, "eos_token_id", 2) or 2
+            self.lexical_head: LexicalHead | None = LexicalHead(
+                hidden_size=config.hidden_size,
+                special_token_ids=(pad_id, bos_id, eos_id),
+            )
+        else:
+            self.lexical_head = None
+
     def enable_gradient_checkpointing(self) -> None:
         """Enable gradient checkpointing on the ModernBERT backbone for 16GB GPUs."""
         if hasattr(self.backbone, "gradient_checkpointing_enable"):
@@ -107,13 +119,9 @@ class RIAEncoder(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         compression_ratio: float | None = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Run early layers -> optional ML-ATC -> late layers.
-
-        Returns:
-            last_hidden_state: [B, L', D]
-            effective_attention_mask: [B, L']
-        """
+        return_lexical: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor] | Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Run early layers -> optional LexicalHead & ML-ATC -> late layers."""
         bsz, seq_len = input_ids.shape
         if attention_mask is None:
             attention_mask = torch.ones((bsz, seq_len), dtype=torch.long, device=input_ids.device)
@@ -147,6 +155,12 @@ class RIAEncoder(nn.Module):
             )
             hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
 
+        # Pre-compression Layer-6 Hybrid Lexical (Sparse) Head
+        lex_weights: torch.Tensor | None = None
+        lex_l1: torch.Tensor | None = None
+        if self.lexical_head is not None:
+            lex_weights, lex_l1 = self.lexical_head(hidden_states, input_ids, attention_mask)
+
         # Mid-Layer Adaptive Token Compression (ML-ATC)
         if self.ml_atc is not None and ratio < 1.0:
             prev_len = hidden_states.size(1)
@@ -155,6 +169,7 @@ class RIAEncoder(nn.Module):
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 compression_ratio=ratio,
+                lexical_token_weights=lex_weights,
             )
             if hidden_states.size(1) != prev_len:
                 mask_mapping, pos_emb_mapping = self._prepare_masks_and_rope(
@@ -171,4 +186,6 @@ class RIAEncoder(nn.Module):
             hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
 
         hidden_states = self.backbone.final_norm(hidden_states)
+        if return_lexical:
+            return hidden_states, attention_mask, lex_weights, lex_l1
         return hidden_states, attention_mask
