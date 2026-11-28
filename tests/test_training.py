@@ -64,3 +64,58 @@ def test_four_stages_and_resume(tmp_path):
     batch = next(iter(loader))
     out = reloaded(batch["query_input_ids"], batch["query_attention_mask"])
     assert out["embeddings"].shape == (8, cfg.hidden_size)
+
+
+def test_mid_epoch_checkpoint_resume_and_best_selection(tmp_path):
+    cfg = RIAConfig.mini_test()
+    model = RIAModel(cfg, init_from_pretrained=False)
+    tok = HashTokenizer(vocab_size=cfg.vocab_size, max_length=64)
+    records = generate_synthetic_retrieval_dataset(num_samples=24, teacher_dim=cfg.teacher_dim)
+    ds = RetrievalDataset(records, commercial_only=True)
+    loader = DataLoader(ds, batch_size=8, shuffle=False, collate_fn=RetrievalCollator(tok, max_length=64))
+
+    saved_paths = []
+    trainer = RIATrainer(
+        model=model,
+        stage_config=StageConfig(stage="stage2_contrastive", epochs=1, lr=1e-3, save_every_steps=1, log_every_steps=1),
+        output_dir=tmp_path,
+        on_checkpoint_saved=lambda p: saved_paths.append(str(p)),
+    )
+    res = trainer.train(loader, val_loader=loader)
+    assert res["best_checkpoint_dir"] is not None
+    assert (tmp_path / "stage2_contrastive" / "latest" / "trainer_state.pt").exists()
+    assert (tmp_path / "stage2_contrastive" / "best" / "trainer_state.pt").exists()
+    assert len(saved_paths) >= 3
+
+    # Resume from latest checkpoint and run 1 more epoch
+    trainer2 = RIATrainer(
+        model=RIAModel(cfg, init_from_pretrained=False),
+        stage_config=StageConfig(stage="stage2_contrastive", epochs=2, lr=1e-3, save_every_steps=1),
+        output_dir=tmp_path,
+    )
+    res2 = trainer2.train(loader, val_loader=loader, resume_from=res["latest_checkpoint_dir"])
+    assert len(res2["history"]) == 1  # only epoch 2 ran after resuming from epoch 1
+
+
+def test_variants_export_and_plotting(tmp_path):
+    from ria.evaluation.plotting import plot_efficiency_vs_quality, plot_training_curves
+    from ria.export.variants import export_and_verify_variants
+
+    cfg = RIAConfig.mini_test()
+    model = RIAModel(cfg, init_from_pretrained=False)
+    tok = HashTokenizer(vocab_size=cfg.vocab_size, max_length=32)
+
+    report = export_and_verify_variants(model, tok, tmp_path / "variants", seq_len=16)
+    for k in ("fp32", "fp16", "onnx_fp32", "onnx_int8"):
+        assert k in report
+        assert report[k]["finite"] is True
+        assert report[k]["size_mb"] > 0
+    assert "pytorch_int8" in report and report["pytorch_int8"]["finite"] is True
+
+    p1 = plot_training_curves(
+        [{"global_step": 1, "train_loss": 1.2, "val_loss": 1.1}, {"global_step": 2, "train_loss": 0.9, "val_loss": 0.95}],
+        tmp_path / "training_curves.png",
+    )
+    p2 = plot_efficiency_vs_quality(report, tmp_path / "efficiency.png")
+    assert p1.exists() and p1.stat().st_size > 0
+    assert p2.exists() and p2.stat().st_size > 0

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import logging
 from pathlib import Path
 import random
-from typing import Any
+import time
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -50,13 +51,14 @@ class StageConfig:
     decorr_weight: float = 0.01
     lexical_infonce_weight: float = 0.1
     lexical_sparsity_weight: float = 1.0e-4
-    decorr_weight: float = 0.01
-    lexical_infonce_weight: float = 0.1
-    lexical_sparsity_weight: float = 1.0e-4
+    save_every_steps: int = 250
+    log_every_steps: int = 50
+    eval_every_steps: int = 0
+    early_stopping_patience: int = 0
 
 
 class RIATrainer:
-    """Executes Stage 1-4 training, validation, and checkpointing."""
+    """Executes Stage 1-4 training, validation, checkpointing, and fault recovery."""
 
     def __init__(
         self,
@@ -64,11 +66,13 @@ class RIATrainer:
         stage_config: StageConfig,
         output_dir: str | Path,
         device: str | torch.device | None = None,
+        on_checkpoint_saved: Callable[[Path], None] | None = None,
     ) -> None:
         self.model = model
         self.cfg = stage_config
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.on_checkpoint_saved = on_checkpoint_saved
         self.device = torch.device(
             device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
         )
@@ -97,9 +101,10 @@ class RIATrainer:
         self._rng = random.Random(42)
 
     def _move_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+        non_blocking = self.device.type == "cuda"
         moved: dict[str, Any] = {}
         for k, v in batch.items():
-            moved[k] = v.to(self.device) if isinstance(v, torch.Tensor) else v
+            moved[k] = v.to(self.device, non_blocking=non_blocking) if isinstance(v, torch.Tensor) else v
         return moved
 
     def _encode_negatives(
@@ -118,7 +123,7 @@ class RIATrainer:
         )
         return neg_out["base_embeddings"].view(bsz, num_negs, -1)
 
-    def compute_stage_loss(self, batch: dict[str, Any]) -> tuple[torch.Tensor, dict[str, float]]:
+    def compute_stage_loss(self, batch: dict[str, Any]) -> tuple[torch.Tensor, dict[str, Any]]:
         stage = self.cfg.stage
 
         if stage == "stage1_alignment":
@@ -140,7 +145,7 @@ class RIATrainer:
                 loss = 0.5 * (loss_q + loss_p)
             else:
                 loss = self.infonce_loss(q_out["embeddings"], p_out["embeddings"])
-            return loss, {"loss": float(loss.detach().cpu())}
+            return loss, {}
 
         if stage == "stage2_contrastive":
             use_lex = self.model.config.use_lexical_head and self.cfg.lexical_sparsity_weight > 0.0
@@ -183,10 +188,9 @@ class RIATrainer:
                 loss = loss + self.cfg.kl_weight * self.kl_loss(
                     student_scores, batch["teacher_scores"]
                 )
-            return loss, {"loss": float(loss.detach().cpu())}
+            return loss, {}
 
         if stage == "stage3_long_context":
-            # Asymmetric compression: queries stay at rho=1.0; documents use rho ~ U(0.33, 1.0)
             rho = self._rng.uniform(
                 self.cfg.compression_ratio_min, self.cfg.compression_ratio_max
             )
@@ -228,7 +232,7 @@ class RIATrainer:
                     + self.cfg.lexical_infonce_weight * lex_nce
                     + self.cfg.lexical_sparsity_weight * lex_l1
                 )
-            return loss, {"loss": float(loss.detach().cpu()), "rho": rho}
+            return loss, {"rho": rho}
 
         if stage == "stage4_mrl_qat":
             use_lex = self.model.config.use_lexical_head and self.cfg.lexical_sparsity_weight > 0.0
@@ -259,32 +263,66 @@ class RIATrainer:
                     + self.cfg.lexical_infonce_weight * lex_nce
                     + self.cfg.lexical_sparsity_weight * lex_l1
                 )
-                metrics["lex_l1"] = float(lex_l1.detach().cpu())
-            metrics["loss"] = float(loss.detach().cpu())
             return loss, metrics
 
         raise ValueError(f"Unknown training stage: {stage}")
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def evaluate(self, val_loader: DataLoader) -> dict[str, float]:
         self.model.eval()
-        losses: list[float] = []
+        total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+        count = 0
         for batch in val_loader:
             batch = self._move_batch(batch)
-            loss, _ = self.compute_stage_loss(batch)
-            losses.append(float(loss.detach().cpu()))
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+                loss, _ = self.compute_stage_loss(batch)
+            total_loss = total_loss + loss.detach().float()
+            count += 1
         self.model.train()
-        return {"val_loss": sum(losses) / max(1, len(losses))}
+        return {"val_loss": float((total_loss / max(1, count)).item())}
+
+    def _emit_checkpoint(
+        self,
+        ckpt_dir: Path,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler.LRScheduler,
+        epoch: int,
+        batch_idx: int,
+        global_step: int,
+        best_val_loss: float | None,
+        metrics: dict[str, Any],
+    ) -> Path:
+        path = save_checkpoint(
+            ckpt_dir,
+            model=self.model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            stage=self.cfg.stage,
+            epoch=epoch,
+            global_step=global_step,
+            metrics=metrics,
+            scaler=self.scaler if self.use_fp16 else None,
+            best_val_loss=best_val_loss,
+            batch_idx=batch_idx,
+        )
+        if self.on_checkpoint_saved is not None:
+            self.on_checkpoint_saved(path)
+        return path
 
     def train(
         self,
         train_loader: DataLoader,
         val_loader: DataLoader | None = None,
         resume_from: str | Path | None = None,
+        on_checkpoint_saved: Callable[[Path], None] | None = None,
     ) -> dict[str, Any]:
-        total_steps = max(
-            1, (len(train_loader) // max(1, self.cfg.grad_accum_steps)) * self.cfg.epochs
-        )
+        if on_checkpoint_saved is not None:
+            self.on_checkpoint_saved = on_checkpoint_saved
+
+        accum = max(1, self.cfg.grad_accum_steps)
+        steps_per_epoch = max(1, (len(train_loader) + accum - 1) // accum)
+        total_steps = max(1, steps_per_epoch * self.cfg.epochs)
+
         optimizer = build_optimizer(
             self.model, lr=self.cfg.lr, weight_decay=self.cfg.weight_decay
         )
@@ -296,38 +334,69 @@ class RIATrainer:
         )
 
         start_epoch = 0
+        resume_batch_idx = -1
         global_step = 0
+        best_val_loss: float | None = None
         if resume_from is not None:
             state = load_checkpoint(
                 resume_from, self.model, map_location=str(self.device)
             )
             if state.get("stage") == self.cfg.stage:
-                load_checkpoint(
+                state = load_checkpoint(
                     resume_from,
                     self.model,
                     optimizer,
                     scheduler,
+                    scaler=self.scaler if self.use_fp16 else None,
                     map_location=str(self.device),
+                    restore_rng=True,
                 )
                 start_epoch = int(state.get("epoch", 0))
+                resume_batch_idx = int(state.get("batch_idx", -1))
                 global_step = int(state.get("global_step", 0))
+                best_val_loss = state.get("best_val_loss")
+
+        stage_root = self.output_dir / self.cfg.stage
+        best_dir = stage_root / "best"
+        latest_dir = stage_root / "latest"
+        best_ckpt_path: Path | None = best_dir if (best_dir / "trainer_state.pt").exists() else None
 
         history: list[dict[str, float]] = []
+        step_history: list[dict[str, float]] = []
         skipped_steps = 0
+        no_improve_count = 0
+        stopped_early = False
+
         self.model.train()
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
 
         for epoch in range(start_epoch, self.cfg.epochs):
-            epoch_losses: list[float] = []
-            for step, batch in enumerate(train_loader):
-                batch = self._move_batch(batch)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
-                    loss, metrics = self.compute_stage_loss(batch)
-                    scaled_loss = loss / max(1, self.cfg.grad_accum_steps)
-                self.scaler.scale(scaled_loss).backward()
-                epoch_losses.append(float(loss.detach().cpu()))
+            epoch_loss_gpu = torch.zeros((), device=self.device, dtype=torch.float32)
+            epoch_micro_count = 0
+            window_loss_gpu = torch.zeros((), device=self.device, dtype=torch.float32)
+            window_micro_count = 0
+            window_samples = 0
+            t_window = time.perf_counter()
 
-                if (step + 1) % self.cfg.grad_accum_steps == 0 or (step + 1) == len(train_loader):
+            for step, batch in enumerate(train_loader):
+                if epoch == start_epoch and step <= resume_batch_idx:
+                    continue
+
+                batch = self._move_batch(batch)
+                bsz = batch["query_input_ids"].size(0)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=self.use_fp16):
+                    loss, _ = self.compute_stage_loss(batch)
+                    scaled_loss = loss / accum
+                self.scaler.scale(scaled_loss).backward()
+
+                detached = loss.detach().float()
+                epoch_loss_gpu = epoch_loss_gpu + detached
+                epoch_micro_count += 1
+                window_loss_gpu = window_loss_gpu + detached
+                window_micro_count += 1
+                window_samples += bsz
+
+                if (step + 1) % accum == 0 or (step + 1) == len(train_loader):
                     self.scaler.unscale_(optimizer)
                     nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip_norm)
                     prev_scale = self.scaler.get_scale() if self.use_fp16 else 1.0
@@ -336,36 +405,142 @@ class RIATrainer:
                     if self.use_fp16 and self.scaler.get_scale() < prev_scale:
                         skipped_steps += 1
                     scheduler.step()
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     global_step += 1
-                    if global_step % 50 == 0:
+
+                    if self.cfg.log_every_steps > 0 and global_step % self.cfg.log_every_steps == 0:
+                        dt = max(1e-6, time.perf_counter() - t_window)
+                        avg_win_loss = float((window_loss_gpu / max(1, window_micro_count)).item())
+                        vram_mb = (
+                            torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+                            if torch.cuda.is_available()
+                            else 0.0
+                        )
+                        lr_now = float(scheduler.get_last_lr()[0])
+                        step_rec = {
+                            "global_step": global_step,
+                            "epoch": epoch + 1,
+                            "train_loss": avg_win_loss,
+                            "lr": lr_now,
+                            "grad_scale": float(self.scaler.get_scale() if self.use_fp16 else 1.0),
+                            "amp_skipped_steps": skipped_steps,
+                            "samples_per_sec": window_samples / dt,
+                            "vram_mb": vram_mb,
+                        }
+                        step_history.append(step_rec)
                         logger.info(
-                            "step=%d loss=%.4f grad_scale=%.1f amp_skipped_steps=%d",
+                            "step=%d loss=%.4f lr=%.2e sps=%.1f vram=%.0fMB",
                             global_step,
-                            epoch_losses[-1],
-                            self.scaler.get_scale() if self.use_fp16 else 1.0,
-                            skipped_steps,
+                            avg_win_loss,
+                            lr_now,
+                            step_rec["samples_per_sec"],
+                            vram_mb,
+                        )
+                        window_loss_gpu.zero_()
+                        window_micro_count = 0
+                        window_samples = 0
+                        t_window = time.perf_counter()
+
+                    if self.cfg.eval_every_steps > 0 and val_loader is not None and global_step % self.cfg.eval_every_steps == 0:
+                        val_res = self.evaluate(val_loader)
+                        v_loss = val_res["val_loss"]
+                        if best_val_loss is None or v_loss < best_val_loss:
+                            best_val_loss = v_loss
+                            no_improve_count = 0
+                            best_ckpt_path = self._emit_checkpoint(
+                                best_dir,
+                                optimizer,
+                                scheduler,
+                                epoch=epoch,
+                                batch_idx=step,
+                                global_step=global_step,
+                                best_val_loss=best_val_loss,
+                                metrics={"best_val_loss": best_val_loss, "global_step": global_step},
+                            )
+                        else:
+                            no_improve_count += 1
+                            if self.cfg.early_stopping_patience > 0 and no_improve_count >= self.cfg.early_stopping_patience:
+                                stopped_early = True
+
+                    if self.cfg.save_every_steps > 0 and global_step % self.cfg.save_every_steps == 0:
+                        self._emit_checkpoint(
+                            latest_dir,
+                            optimizer,
+                            scheduler,
+                            epoch=epoch,
+                            batch_idx=step,
+                            global_step=global_step,
+                            best_val_loss=best_val_loss,
+                            metrics={"global_step": global_step, "epoch": epoch + 1},
                         )
 
-            epoch_summary = {
+                    if stopped_early:
+                        break
+
+            resume_batch_idx = -1
+            avg_epoch_loss = float((epoch_loss_gpu / max(1, epoch_micro_count)).item())
+            epoch_summary: dict[str, Any] = {
                 "epoch": epoch + 1,
-                "train_loss": sum(epoch_losses) / max(1, len(epoch_losses)),
+                "train_loss": avg_epoch_loss,
+                "lr": float(scheduler.get_last_lr()[0]),
                 "global_step": global_step,
                 "amp_skipped_steps": skipped_steps,
                 "grad_scale": float(self.scaler.get_scale() if self.use_fp16 else 1.0),
             }
             if val_loader is not None:
-                epoch_summary.update(self.evaluate(val_loader))
-            history.append(epoch_summary)
+                val_res = self.evaluate(val_loader)
+                epoch_summary.update(val_res)
+                v_loss = val_res["val_loss"]
+                if best_val_loss is None or v_loss < best_val_loss:
+                    best_val_loss = v_loss
+                    no_improve_count = 0
+                    best_ckpt_path = self._emit_checkpoint(
+                        best_dir,
+                        optimizer,
+                        scheduler,
+                        epoch=epoch + 1,
+                        batch_idx=-1,
+                        global_step=global_step,
+                        best_val_loss=best_val_loss,
+                        metrics={"history": history + [epoch_summary], "best_val_loss": best_val_loss},
+                    )
+                else:
+                    no_improve_count += 1
+                    if self.cfg.early_stopping_patience > 0 and no_improve_count >= self.cfg.early_stopping_patience:
+                        stopped_early = True
 
-        ckpt_path = save_checkpoint(
-            self.output_dir / self.cfg.stage,
-            model=self.model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            stage=self.cfg.stage,
-            epoch=self.cfg.epochs,
+            history.append(epoch_summary)
+            self._emit_checkpoint(
+                latest_dir,
+                optimizer,
+                scheduler,
+                epoch=epoch + 1,
+                batch_idx=-1,
+                global_step=global_step,
+                best_val_loss=best_val_loss,
+                metrics={"history": history, "best_val_loss": best_val_loss},
+            )
+            if stopped_early:
+                logger.info("Early stopping triggered at epoch %d (best_val_loss=%.4f)", epoch + 1, best_val_loss or 0.0)
+                break
+
+        final_ckpt = self._emit_checkpoint(
+            stage_root,
+            optimizer,
+            scheduler,
+            epoch=len(history),
+            batch_idx=-1,
             global_step=global_step,
-            metrics={"history": history},
+            best_val_loss=best_val_loss,
+            metrics={"history": history, "step_history": step_history, "best_val_loss": best_val_loss},
         )
-        return {"checkpoint_dir": str(ckpt_path), "history": history}
+        return {
+            "checkpoint_dir": str(best_ckpt_path or final_ckpt),
+            "final_checkpoint_dir": str(final_ckpt),
+            "best_checkpoint_dir": str(best_ckpt_path) if best_ckpt_path is not None else None,
+            "latest_checkpoint_dir": str(latest_dir),
+            "best_val_loss": best_val_loss,
+            "stopped_early": stopped_early,
+            "history": history,
+            "step_history": step_history,
+        }

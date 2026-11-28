@@ -1,14 +1,17 @@
-"""Hugging Face Hub packaging, model card generation, and upload helpers."""
+"""Hugging Face Hub packaging, model card generation, and secure release publishing."""
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
+import shutil
+from typing import Any
 
 from ria.models.ria_model import RIAModel
 
 
 MODEL_CARD_TEMPLATE = """---
-license: apache-2.0
 license: agpl-3.0
 language:
 - multilingual
@@ -24,38 +27,87 @@ library_name: ria
 
 # {model_name}
 
-**Retrieval Intelligence Agent (RIA)** is an open-weight, CPU-first, multilingual, long-context semantic retrieval model initialized from `{backbone}` and trained with:
+**Riea (`{model_name}`)** is an open-weight, CPU-first, multilingual, long-context semantic retrieval model initialized from `{backbone}` and released under **GNU AGPL-3.0**.
 
-1. **Mid-Layer Adaptive Token Compression (ML-ATC)** after layer {compression_layer}.
-2. **Dual-Geometry Knowledge Distillation** (embedding-space alignment + similarity-matrix KL).
-3. **Joint Matryoshka Representation Learning & Quantization-Aware Training (MRL-STE-QAT)** across dimensions `{dims}`.
-4. **Positive-Aware Cross-Lingual Hard-Negative Mining (`TopK-PercPos`)**.
+## 1. Architecture & Research Contributions
 
-## Quickstart
+1. **Mid-Layer Adaptive Token Compression (`ATRR + SMRA`):** Compresses sequences after layer {compression_layer} using learned salience + local surprise scoring and linear-time block-local Soft-Merge Residual Absorption (`O(L * B_d)`), with decoupled RoPE `position_ids` and contiguous compressed-index sliding-window attention.
+2. **Multi-Scale Salience-Weighted Pooling (`MS-SWP`) & Sparse Lexical Head:** Combines mean and learned attention pooling with a `ReLU(Linear)` lexical head trained via `LexicalInfoNCELoss`.
+3. **Dual-Geometry Knowledge Distillation:** Joint embedding alignment and similarity-matrix KL divergence.
+4. **Joint Matryoshka & Self-Distilled Quantization (`MRL-STE-QAT + SDQC`):** Nested `{dims}` dimensions trained in FP32, per-vector absmax INT8-STE, and 1-bit Binary-STE with bit decorrelation.
+
+## 2. Quickstart
 
 ```python
 from ria import RIAEmbedder
 
-model = RIAEmbedder.from_pretrained("YOUR_ORGANIZATION/{model_name}")
-query_vector = model.encode_query("How does semantic retrieval work?")
-document_vectors = model.encode_documents([
-    "Semantic retrieval uses vector representations.",
-    "Neural networks can learn contextual embeddings."
-])
-scores = model.similarity(query_vector, document_vectors)
+model = RIAEmbedder.from_pretrained("{repo_id}")
+query_vec = model.encode_query("How does adaptive token compression work?", output_dim=256)
+doc_vecs = model.encode_documents(
+    ["Mid-layer compression retains high-salience entities after layer 6."],
+    output_dim=256,
+    compression_ratio=0.5,
+    precision="int8",
+)
+scores = model.similarity(query_vec, doc_vecs)
 ```
 
-## License
+## 3. Training Methodology & Dataset Governance
 
-Apache 2.0 (commercial-safe training mixture excluding MS MARCO).
-GNU Affero General Public License v3.0 (AGPL-3.0).
+- **Curriculum:** Stage 1 Alignment -> Stage 2 Contrastive + Lexical -> Stage 3 Long-Context Asymmetric Compression -> Stage 4 `MRL-STE-QAT + SDQC + Bit Decorrelation`.
+- **Commercial-Safe Data:** Trained exclusively on permissive datasets (`apache-2.0`, `mit`, `bsd-*`, `cc-by-*`, `cc-by-sa-*`, `cc0-1.0`, `odc-by`), explicitly excluding MS MARCO / mMARCO and deduplicated against all 13 `NanoBEIR-en` subsets (`0` overlap).
+
+## 4. Evaluation & Model Variants
+
+{evaluation_section}
+
+{variants_section}
+
+## 5. Known Limitations & Hardware Requirements
+
+- Trained on budgeted single-GPU (NVIDIA T4 16 GB) pilot/staged runs; full multilingual MTEB/MIRACL coverage depends on the published training stage.
+- Inference runs on CPU, Apple Silicon, or CUDA GPUs; ONNX FP32 and INT8 variants are provided for CPU deployment.
+
+## 6. License
+
+Released under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
 """
+
+
+def _format_eval_markdown(eval_summary: dict[str, Any] | None) -> str:
+    if not eval_summary:
+        return "*Pending evaluation report (`evaluation/eval_report.json`).*"
+    lines = ["| Metric / Split | Value |", "| :--- | :--- |"]
+    for k, v in eval_summary.items():
+        if isinstance(v, float):
+            lines.append(f"| `{k}` | `{v:.4f}` |")
+        elif isinstance(v, dict):
+            lines.append(f"| `{k}` | `{json.dumps(v)}` |")
+    return "\n".join(lines)
+
+
+def _format_variants_markdown(variant_report: dict[str, Any] | None) -> str:
+    if not variant_report:
+        return "*No variant verification report attached.*"
+    lines = [
+        "| Variant | Size (MB) | CPU p50 (ms) | Cosine vs. FP32 | Finite |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+    ]
+    for name, info in variant_report.items():
+        lines.append(
+            f"| `{name}` | {info.get('size_mb', '-')} | {info.get('p50_ms', '-')} | "
+            f"{info.get('cosine_vs_ref', '-')} | {info.get('finite', '-')} |"
+        )
+    return "\n".join(lines)
 
 
 def prepare_huggingface_repo(
     model: RIAModel,
     output_dir: str | Path,
     tokenizer=None,
+    repo_id: str = "Cyrax321/riea-r1-small",
+    eval_summary: dict[str, Any] | None = None,
+    variant_report: dict[str, Any] | None = None,
 ) -> Path:
     """Save safetensors weights, config, optional tokenizer, and README.md model card."""
     out = Path(output_dir)
@@ -67,23 +119,88 @@ def prepare_huggingface_repo(
 
     card = MODEL_CARD_TEMPLATE.format(
         model_name=model.config.model_name,
-        backbone=model.config.backbone_name_or_path or "modernbert",
+        backbone=model.config.backbone_name_or_path or "jhu-clsp/mmBERT-small",
         compression_layer=model.config.compression_layer,
         dims=model.config.matryoshka_dims,
+        repo_id=repo_id,
+        evaluation_section=_format_eval_markdown(eval_summary),
+        variants_section=_format_variants_markdown(variant_report),
     )
     (out / "README.md").write_text(card, encoding="utf-8")
     return out
+
+
+def assemble_release_bundle(
+    bundle_dir: str | Path,
+    model: RIAModel,
+    tokenizer: Any,
+    repo_id: str,
+    variants_dir: str | Path | None = None,
+    eval_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    experiments_dir: str | Path | None = None,
+    plots_dir: str | Path | None = None,
+    best_checkpoint_dir: str | Path | None = None,
+    license_path: str | Path = "LICENSE",
+    eval_summary: dict[str, Any] | None = None,
+    variant_report: dict[str, Any] | None = None,
+) -> Path:
+    """Assemble standard HF repository layout with model, variants, eval, logs, and plots."""
+    root = Path(bundle_dir)
+    root.mkdir(parents=True, exist_ok=True)
+
+    # Top-level HF standard files + model/
+    prepare_huggingface_repo(
+        model,
+        root,
+        tokenizer=tokenizer,
+        repo_id=repo_id,
+        eval_summary=eval_summary,
+        variant_report=variant_report,
+    )
+    if variants_dir is not None and Path(variants_dir).exists():
+        for sub in ("model", "fp16", "int8", "onnx", "tokenizer"):
+            src = Path(variants_dir) / sub
+            if src.exists():
+                shutil.copytree(src, root / sub, dirs_exist_ok=True)
+        ver_json = Path(variants_dir) / "variants_verification.json"
+        if ver_json.exists():
+            (root / "evaluation").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ver_json, root / "evaluation" / "variants_verification.json")
+
+    for name, src_dir in (
+        ("evaluation", eval_dir),
+        ("logs", logs_dir),
+        ("experiments", experiments_dir),
+        ("plots", plots_dir),
+    ):
+        if src_dir is not None and Path(src_dir).exists():
+            shutil.copytree(src_dir, root / name, dirs_exist_ok=True)
+
+    if best_checkpoint_dir is not None and Path(best_checkpoint_dir).exists():
+        shutil.copytree(best_checkpoint_dir, root / "checkpoints" / "best", dirs_exist_ok=True)
+
+    if Path(license_path).exists():
+        shutil.copy2(license_path, root / "LICENSE")
+
+    return root
 
 
 def upload_to_huggingface(
     repo_dir: str | Path,
     repo_id: str,
     private: bool = False,
+    token: str | None = None,
 ) -> str:
-    """Upload prepared repository directory to Hugging Face Hub."""
+    """Upload prepared repository directory to Hugging Face Hub using env/Colab secret token."""
     from huggingface_hub import HfApi
 
-    api = HfApi()
+    resolved_token = token or os.environ.get("HF_TOKEN")
+    if not resolved_token:
+        raise RuntimeError(
+            "HF_TOKEN is not set. Provide it via Colab Secrets (HF_TOKEN) or environment variables."
+        )
+    api = HfApi(token=resolved_token)
     api.create_repo(repo_id=repo_id, exist_ok=True, private=private)
     url = api.upload_folder(folder_path=str(repo_dir), repo_id=repo_id)
     return str(url)
