@@ -1,0 +1,43 @@
+# RIA Experimental Matrix (EXP-001 to EXP-007)
+experiments:
+  EXP-001:
+    title: "Baseline Reproduction & Efficiency Frontier"
+    baselines:
+      - "Alibaba-NLP/gte-modernbert-base"
+      - "Snowflake/snowflake-arctic-embed-m-v2.0"
+      - "google/embeddinggemma-300m"
+      - "Qwen/Qwen3-Embedding-0.6B"
+      - "BAAI/bge-small-en-v1.5"
+    metrics: ["ndcg@10", "recall@10", "mrr@10", "p50_latency_ms", "peak_ram_mb", "disk_size_mb"]
+
+  EXP-002:
+    title: "Dataset Curation & Positive-Aware Hard-Negative Mining"
+    compare: ["random_negatives", "unfiltered_dense_negatives", "topk_percpos_ensemble"]
+
+  EXP-003:
+    title: "Vanilla mmBERT-base Retrieval Baseline"
+    backbone: "jhu-clsp/mmBERT-base"
+    ml_atc: false
+    distillation: false
+    mrl: false
+    qat: false
+
+  EXP-004:
+    title: "Dual-Geometry Distillation & ML-ATC Ablation"
+    compression_positions: ["none", "layer_0", "layer_6"]
+    compression_ratios: [0.33, 0.5, 0.75, 1.0]
+    distillation: [false, true]
+
+  EXP-005:
+    title: "MRL & Quantization-Aware Training (INT8 vs Binary)"
+    precisions: ["fp32", "int8_ptq", "int8_qat", "binary_ptq", "binary_qat"]
+    dims: [768, 512, 256, 128]
+
+  EXP-006:
+    title: "ONNX Export & CPU Deployment Optimization"
+    formats: ["onnx_fp32", "onnx_int8", "onnx_int4_emb_int8_body"]
+    numerical_tolerance_atol: 1.0e-3
+
+  EXP-007:
+    title: "Final Held-Out Evaluation"
+    suites: ["NanoBEIR", "BEIR", "MTEB-eng-v2", "MIRACL", "LoCo"]
