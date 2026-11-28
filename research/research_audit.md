@@ -1,7 +1,7 @@
 # RIA Research & Architecture Audit
 
 **Document Status:** Verified Independent Audit  
-**Target Project:** Retrieval Intelligence Agent (RIA) — `RIA-Base-307M` & `RIA-Tiny-140M`  
+**Target Project:** Retrieval Intelligence Agent (RIA): `RIA-Base-307M` & `RIA-Tiny-140M`  
 **Primary Backbone:** `jhu-clsp/mmBERT-base`
 
 ---
@@ -53,8 +53,8 @@ Inspected directly from `config.json` and `tokenizer_config.json` on Hugging Fac
 | `model_type` | ModernBERT | `modernbert` (`ModernBertForMaskedLM`) | `modernbert` (`ModernBertForMaskedLM`) | Verified |
 | `hidden_size` | 768 | `768` | `384` | Verified |
 | `num_hidden_layers` | 22 | `22` | `22` | Verified |
-| `num_attention_heads` | — | `12` | `6` | Verified |
-| `intermediate_size` | — | `1152` (GeGLU) | `1152` (GeGLU) | Verified |
+| `num_attention_heads` | N/A | `12` | `6` | Verified |
+| `intermediate_size` | N/A | `1152` (GeGLU) | `1152` (GeGLU) | Verified |
 | `vocab_size` | 256K | `256000` (Gemma 2 tokenizer) | `256000` | Verified |
 | `max_position_embeddings` | 8,192 | `8192` | `8192` | Verified |
 | `local_attention` | Alternating local-global | `128` (window), global every `3` layers | `128`, global every `3` layers | Verified |
@@ -71,9 +71,9 @@ Inspected directly from `config.json` and `tokenizer_config.json` on Hugging Fac
 
 ### Datasets (Hugging Face Hub API)
 All 8 cataloged datasets exist on Hugging Face:
-- `sentence-transformers/embedding-training-data` (mixed per-file licenses — requires allowlist)
-- `Shitao/bge-m3-data` (mixed open research — audit required before commercial release)
-- `sentence-transformers/msmarco` & `msmarco-hard-negatives` (non-commercial — academic ablation only)
+- `sentence-transformers/embedding-training-data` (mixed per-file licenses; requires allowlist)
+- `Shitao/bge-m3-data` (mixed open research; audit required before commercial release)
+- `sentence-transformers/msmarco` & `msmarco-hard-negatives` (non-commercial; academic ablation only)
 - `unicamp-dl/mmarco` (inherits MS MARCO non-commercial restriction)
 - `sentence-transformers/quantized-retrieval-data` (Apache 2.0 / source-inherited)
 - `sentence-transformers/parallel-sentences-opus-100` (OPUS open terms)

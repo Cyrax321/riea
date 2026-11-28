@@ -19,7 +19,7 @@ This file tracks all executed experiments (`EXP-001` through `EXP-007`). Only di
   - `pytorch_fp32`: p50 = `2.92 ms`, peak RSS = `362.8 MB`
   - `onnx_fp32`: p50 = `2.38 ms`, disk = `1.72 MB`, peak RSS = `384.5 MB`
   - `onnx_int8`: p50 = `2.52 ms`, disk = `0.71 MB`, peak RSS = `384.8 MB`
-- **Engineering Test Suite:** `pytest` — 9/9 passed (encoder, ML-ATC compression, dual-geometry distillation, MRL, INT8/Binary STE & bit-packing, 4-stage training & resume, `RIAEmbedder`, ONNX parity).
+- **Engineering Test Suite:** `pytest` (9/9 passed: encoder, ML-ATC compression, dual-geometry distillation, MRL, INT8/Binary STE & bit-packing, 4-stage training & resume, `RIAEmbedder`, ONNX parity).
 
 ---
 

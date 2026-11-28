@@ -1,5 +1,4 @@
-# Riea — Multilingual Long-Context Retrieval Model Family
-# Riea — Multilingual Long-Context Semantic Retrieval Models
+# Riea: Multilingual Long-Context Semantic Retrieval Models
 
 **Riea** is an open-weight, CPU-first, multilingual, long-context semantic retrieval model family initialized from `jhu-clsp/mmBERT` (MIT License) and released under **Apache 2.0**.
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
@@ -165,7 +164,7 @@ python examples/basic_retrieval.py
 
 ## 7. License & Citation
 
-This repository is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
+This repository is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See [LICENSE](LICENSE) for full terms.
 
 ```bibtex
 @software{riea2026,
