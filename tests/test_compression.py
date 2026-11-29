@@ -109,3 +109,19 @@ def test_lexical_infonce_non_collapse():
         # Matched tokens must have positive non-collapsed lexical weights
         assert qw[:, 1].sum().item() > 0.0
         assert final_loss < initial_loss
+
+
+def test_fp16_pooling_and_compression_no_overflow():
+    from ria.models.pooling import SequencePooling
+
+    pool = SequencePooling(mode="salience_hybrid", hidden_size=32).half()
+    comp = MidLayerAdaptiveTokenCompression(hidden_size=32, salience_hidden_dim=16, min_length_threshold=8).half()
+    x = torch.randn(2, 16, 32, dtype=torch.float16)
+    mask = torch.ones(2, 16, dtype=torch.long)
+    mask[:, 12:] = 0
+
+    pooled = pool(x, mask)
+    assert torch.isfinite(pooled).all()
+
+    out_x, _, _ = comp(x, mask, compression_ratio=0.5)
+    assert torch.isfinite(out_x).all()

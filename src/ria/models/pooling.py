@@ -30,10 +30,10 @@ class SequencePooling(nn.Module):
             self.mix_gate = nn.Parameter(torch.tensor(-1.38))
 
     def _mean_pool(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        mask = attention_mask.unsqueeze(-1).to(dtype=hidden_states.dtype)
-        summed = (hidden_states * mask).sum(dim=1)
-        counts = mask.sum(dim=1).clamp(min=1e-9)
-        return summed / counts
+        mask = attention_mask.unsqueeze(-1).float()
+        summed = (hidden_states.float() * mask).sum(dim=1)
+        counts = mask.sum(dim=1).clamp(min=1e-6)
+        return (summed / counts).to(dtype=hidden_states.dtype)
 
     def forward(
         self,
@@ -51,11 +51,11 @@ class SequencePooling(nn.Module):
 
         if self.mode == "salience_hybrid":
             mean_vec = self._mean_pool(hidden_states, attention_mask)
-            scores = self.attn_scorer(hidden_states).squeeze(-1)
+            scores = self.attn_scorer(hidden_states).squeeze(-1).float()
             scores = scores.masked_fill(attention_mask <= 0, -1e9)
-            weights = F.softmax(scores, dim=-1).unsqueeze(-1)
+            weights = F.softmax(scores, dim=-1).to(dtype=hidden_states.dtype).unsqueeze(-1)
             salience_vec = (hidden_states * weights).sum(dim=1)
-            g = torch.sigmoid(self.mix_gate)
+            g = torch.sigmoid(self.mix_gate).to(dtype=hidden_states.dtype)
             return (1.0 - g) * mean_vec + g * salience_vec
 
         return self._mean_pool(hidden_states, attention_mask)

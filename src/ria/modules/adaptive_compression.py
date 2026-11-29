@@ -87,7 +87,7 @@ class MidLayerAdaptiveTokenCompression(nn.Module):
             prefix_mask[:, :k_prefix] = True
             sel_logits = sel_logits.masked_fill(prefix_mask & valid, 1e4)
 
-        sel_logits = sel_logits.masked_fill(~valid, -1e9)
+        sel_logits = sel_logits.float().masked_fill(~valid, -1e9)
         return sel_logits, salience_probs
 
     def _masked_local_context(

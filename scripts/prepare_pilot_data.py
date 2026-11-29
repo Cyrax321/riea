@@ -6,6 +6,7 @@ import argparse
 import gzip
 import json
 from pathlib import Path
+import random
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -103,6 +104,9 @@ def main() -> None:
         1 for r in clean_records if dedup.is_contaminated(r["query"]) or dedup.is_contaminated(r["positive"])
     )
     assert overlap == 0, f"Leakage detected: {overlap}"
+
+    # Shuffle across SQuAD, NQ, and StackExchange before 98/2 train/val split
+    random.Random(42).shuffle(clean_records)
 
     split_idx = max(1, int(0.98 * len(clean_records)))
     train_df = pd.DataFrame(clean_records[:split_idx])
