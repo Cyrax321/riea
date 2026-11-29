@@ -76,6 +76,7 @@ def test_lexical_infonce_non_collapse():
     from ria.losses.contrastive import LexicalInfoNCELoss
     from ria.modules.lexical import LexicalHead
 
+    torch.manual_seed(0)
     head = LexicalHead(hidden_size=32, special_token_ids=(0, 1, 2))
     loss_fn = LexicalInfoNCELoss(temperature=0.2)
     opt = torch.optim.SGD(head.parameters(), lr=0.1)
@@ -85,7 +86,6 @@ def test_lexical_infonce_non_collapse():
     mask = torch.ones_like(q_ids)
 
     # Distinct hidden states for topic 10 vs topic 20
-    torch.manual_seed(0)
     h_q = torch.randn(2, 4, 32)
     h_p = h_q.clone()
 

@@ -137,7 +137,6 @@ def build_arm_config(variant: str, mode: str, dry_run: bool = False) -> RIAConfi
         cfg.decorr_weight = 0.0
         cfg.use_teacher_projection = False
     else:
-        cfg.model_name = f"{cfg.model_name}-riea"
         cfg.pooling_mode = "salience_hybrid"
         cfg.use_ml_atc = True
         cfg.use_lexical_head = True

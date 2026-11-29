@@ -18,7 +18,7 @@ from transformers import AutoModel, AutoTokenizer
 
 from ria.data.collator import HashTokenizer
 from ria.evaluation.benchmarking import measure_rss_mb
-from ria.evaluation.metrics import evaluate_retrieval
+from ria.evaluation.metrics import evaluate_retrieval_suite
 from ria.inference.embedder import RIAEmbedder
 from ria.models.configuration import RIAConfig
 from ria.models.pooling import SequencePooling
@@ -193,7 +193,7 @@ def evaluate_subset_modes(
             scores = embedder.similarity(q_vecs, c_vecs)
             top = torch.topk(scores, k=min(10, len(c_ids)), dim=1).indices.tolist()
             rankings = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top)}
-            results[f"dense_{prec}_{dim}d_rho1.0"] = evaluate_retrieval(rankings, qrels, k=10)
+            results[f"dense_{prec}_{dim}d_rho1.0"] = evaluate_retrieval_suite(rankings, qrels)
 
         if is_ria and eval_quantized_and_compressed:
             q_vecs = embedder.encode_query(q_texts, output_dim=dim, precision="fp32")
@@ -203,7 +203,7 @@ def evaluate_subset_modes(
             scores_comp = embedder.similarity(q_vecs, c_comp)
             top_comp = torch.topk(scores_comp, k=min(10, len(c_ids)), dim=1).indices.tolist()
             rankings_comp = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top_comp)}
-            results[f"dense_fp32_{dim}d_rho0.5"] = evaluate_retrieval(rankings_comp, qrels, k=10)
+            results[f"dense_fp32_{dim}d_rho0.5"] = evaluate_retrieval_suite(rankings_comp, qrels)
 
     if is_ria and getattr(embedder.model.encoder, "lexical_head", None) is not None:
         with torch.no_grad():
@@ -230,7 +230,7 @@ def evaluate_subset_modes(
             s_hyb = hybrid_alpha * s_dense + (1.0 - hybrid_alpha) * s_lex
             top_h = torch.topk(s_hyb, k=min(10, len(c_ids)), dim=1).indices.tolist()
             rankings_h = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top_h)}
-            results[f"hybrid_{dims[0]}d"] = evaluate_retrieval(rankings_h, qrels, k=10)
+            results[f"hybrid_{dims[0]}d"] = evaluate_retrieval_suite(rankings_h, qrels)
 
     results["_efficiency"] = {
         "p50_ms_per_doc": float(sorted(latencies_ms)[len(latencies_ms) // 2]),
@@ -243,10 +243,11 @@ def _macro_for_keys(per_subset: dict[str, dict], subset_keys: list[str], mode_ke
     if not subset_keys:
         return {}
     out: dict[str, dict[str, float]] = {}
+    metric_names = list(next(iter(per_subset.values()))[mode_keys[0]].keys()) if mode_keys else []
     for mk in mode_keys:
         out[mk] = {
             metric: sum(per_subset[sub][mk][metric] for sub in subset_keys) / len(subset_keys)
-            for metric in ("ndcg@10", "recall@10", "mrr@10")
+            for metric in metric_names
         }
     out["_efficiency"] = {
         "mean_p50_ms_per_doc": sum(per_subset[s]["_efficiency"]["p50_ms_per_doc"] for s in subset_keys) / len(subset_keys),

@@ -106,11 +106,14 @@ def test_variants_export_and_plotting(tmp_path):
     tok = HashTokenizer(vocab_size=cfg.vocab_size, max_length=32)
 
     report = export_and_verify_variants(model, tok, tmp_path / "variants", seq_len=16)
-    for k in ("fp32", "fp16", "onnx_fp32", "onnx_int8"):
+    slug = cfg.model_name
+    for suffix in ("fp32", "fp16", "onnx-fp32", "onnx-int8"):
+        k = f"{slug}-{suffix}"
         assert k in report
         assert report[k]["finite"] is True
         assert report[k]["size_mb"] > 0
-    assert "pytorch_int8" in report and report["pytorch_int8"]["finite"] is True
+    k_int8 = f"{slug}-int8"
+    assert k_int8 in report and report[k_int8]["finite"] is True
 
     p1 = plot_training_curves(
         [{"global_step": 1, "train_loss": 1.2, "val_loss": 1.1}, {"global_step": 2, "train_loss": 0.9, "val_loss": 0.95}],

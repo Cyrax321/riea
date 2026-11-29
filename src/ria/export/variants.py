@@ -62,9 +62,10 @@ def export_and_verify_variants(
         ref_emb = model_cpu.encode_raw(input_ids, attention_mask, compression_ratio=1.0)
     assert torch.isfinite(ref_emb).all(), "Reference FP32 output contains non-finite values"
 
+    model_slug = (model_cpu.config.model_name or "riea-r1-small").strip().replace(" ", "-")
     report: dict[str, dict[str, Any]] = {}
     ref_loaded = RIAModel.from_pretrained(ref_dir, init_backbone=False, map_location="cpu").eval()
-    report["fp32"] = {
+    report[f"{model_slug}-fp32"] = {
         "path": str(ref_dir),
         "size_mb": round(directory_size_mb(ref_dir), 3),
         "p50_ms": round(_cpu_latency_ms(lambda: ref_loaded.encode_raw(input_ids, attention_mask)), 3),
@@ -80,7 +81,7 @@ def export_and_verify_variants(
     with torch.no_grad():
         fp16_emb = fp16_loaded.encode_raw(input_ids, attention_mask, compression_ratio=1.0)
     assert torch.isfinite(fp16_emb).all(), "FP16 output contains non-finite values"
-    report["fp16"] = {
+    report[f"{model_slug}-fp16"] = {
         "path": str(fp16_dir),
         "size_mb": round(directory_size_mb(fp16_dir), 3),
         "p50_ms": round(_cpu_latency_ms(lambda: fp16_loaded.encode_raw(input_ids, attention_mask)), 3),
@@ -92,6 +93,8 @@ def export_and_verify_variants(
     int8_dir = out / "int8"
     int8_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ref_dir / "ria_config.json", int8_dir / "ria_config.json")
+    int8_key = f"{model_slug}-int8"
+    int8_file = int8_dir / f"{model_slug}-int8.pt"
     try:
         if getattr(torch.backends.quantized, "engine", "none") == "none":
             engines = getattr(torch.backends.quantized, "supported_engines", [])
@@ -102,26 +105,26 @@ def export_and_verify_variants(
         int8_model = torch.ao.quantization.quantize_dynamic(
             copy.deepcopy(model_cpu), {nn.Linear}, dtype=torch.qint8
         )
-        torch.save(int8_model, int8_dir / "model_int8.pt")
-        int8_loaded = torch.load(int8_dir / "model_int8.pt", map_location="cpu", weights_only=False)
+        torch.save(int8_model, int8_file)
+        int8_loaded = torch.load(int8_file, map_location="cpu", weights_only=False)
         int8_loaded.eval()
         with torch.no_grad():
             int8_emb = int8_loaded.encode_raw(input_ids, attention_mask, compression_ratio=1.0)
         assert torch.isfinite(int8_emb).all(), "PyTorch INT8 output contains non-finite values"
-        report["pytorch_int8"] = {
-            "path": str(int8_dir),
+        report[int8_key] = {
+            "path": str(int8_file),
             "size_mb": round(directory_size_mb(int8_dir), 3),
             "p50_ms": round(_cpu_latency_ms(lambda: int8_loaded.encode_raw(input_ids, attention_mask)), 3),
             "cosine_vs_ref": round(float(F.cosine_similarity(ref_emb, int8_emb, dim=-1).mean()), 6),
             "finite": True,
         }
     except RuntimeError as exc:
-        report["pytorch_int8"] = {"skipped": str(exc), "finite": True}
+        report[int8_key] = {"skipped": str(exc), "finite": True}
 
     # 4. ONNX FP32 + ONNX Dynamic INT8
     onnx_dir = out / "onnx"
-    onnx_fp32 = export_to_onnx(model_cpu, onnx_dir / "model_fp32.onnx", seq_len=seq_len)
-    onnx_int8 = quantize_onnx_dynamic_int8(onnx_fp32, onnx_dir / "model_int8.onnx")
+    onnx_fp32 = export_to_onnx(model_cpu, onnx_dir / f"{model_slug}-fp32.onnx", seq_len=seq_len)
+    onnx_int8 = quantize_onnx_dynamic_int8(onnx_fp32, onnx_dir / f"{model_slug}-int8.onnx")
 
     parity_fp32 = verify_onnx_parity(model_cpu, onnx_fp32, input_ids, attention_mask, atol=1e-3)
     sess_fp32 = ort.InferenceSession(str(onnx_fp32), providers=["CPUExecutionProvider"])
@@ -132,7 +135,7 @@ def export_and_verify_variants(
         )[0]
     )
     assert torch.isfinite(ort_fp32_out).all(), "ONNX FP32 output contains non-finite values"
-    report["onnx_fp32"] = {
+    report[f"{model_slug}-onnx-fp32"] = {
         "path": str(onnx_fp32),
         "size_mb": round(directory_size_mb(onnx_fp32), 3),
         "p50_ms": round(
@@ -157,7 +160,7 @@ def export_and_verify_variants(
         )[0]
     )
     assert torch.isfinite(ort_int8_out).all(), "ONNX INT8 output contains non-finite values"
-    report["onnx_int8"] = {
+    report[f"{model_slug}-onnx-int8"] = {
         "path": str(onnx_int8),
         "size_mb": round(directory_size_mb(onnx_int8), 3),
         "p50_ms": round(
