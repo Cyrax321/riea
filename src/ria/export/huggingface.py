@@ -74,7 +74,23 @@ Released under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
 """
 
 
-def _format_eval_markdown(eval_summary: dict[str, Any] | None) -> str:
+def _format_mode_label(mode: str, model_slug: str = "riea-r1-small") -> str:
+    """Format internal eval mode keys like dense_fp32_384d_rho1.0 with real model names."""
+    if mode.startswith("dense_"):
+        parts = mode.split("_")
+        if len(parts) == 4:
+            _, prec, dim, rho = parts
+            return f"{model_slug}-{prec} ({dim}, {rho.replace('rho', 'rho=')})"
+    if mode.startswith("hybrid_"):
+        dim = mode.split("_", 1)[1]
+        return f"{model_slug}-hybrid ({dim})"
+    return mode
+
+
+def _format_eval_markdown(
+    eval_summary: dict[str, Any] | None,
+    model_slug: str = "riea-r1-small",
+) -> str:
     if not eval_summary:
         return "*Pending evaluation report (`evaluation/eval_report.json`).*"
     # If nested dict of {mode: {metric: float}} (e.g. NanoBEIR macro summary), render a multi-column table.
@@ -88,7 +104,7 @@ def _format_eval_markdown(eval_summary: dict[str, Any] | None) -> str:
             for m in v.keys():
                 if m not in cols:
                     cols.append(m)
-        header = "| Mode | " + " | ".join(cols) + " |"
+        header = "| Model / Mode | " + " | ".join(cols) + " |"
         sep = "| :--- | " + " | ".join([":---:"] * len(cols)) + " |"
         lines = [header, sep]
         for mode, metrics in metric_rows.items():
@@ -96,7 +112,8 @@ def _format_eval_markdown(eval_summary: dict[str, Any] | None) -> str:
                 f"{metrics[c]:.4f}" if isinstance(metrics.get(c), (int, float)) else "-"
                 for c in cols
             )
-            lines.append(f"| `{mode}` | {vals} |")
+            label = _format_mode_label(mode, model_slug=model_slug)
+            lines.append(f"| `{label}` | {vals} |")
         eff = eval_summary.get("_efficiency")
         if isinstance(eff, dict) and eff:
             eff_str = ", ".join(
@@ -116,7 +133,10 @@ def _format_eval_markdown(eval_summary: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
-def _format_variants_markdown(variant_report: dict[str, Any] | None) -> str:
+def _format_variants_markdown(
+    variant_report: dict[str, Any] | None,
+    model_slug: str = "riea-r1-small",
+) -> str:
     if not variant_report:
         return "*No variant verification report attached.*"
     lines = [
@@ -124,8 +144,9 @@ def _format_variants_markdown(variant_report: dict[str, Any] | None) -> str:
         "| :--- | :---: | :---: | :---: | :---: |",
     ]
     for name, info in variant_report.items():
+        display_name = f"{model_slug}-fp32" if name == model_slug else name
         lines.append(
-            f"| `{name}` | {info.get('size_mb', '-')} | {info.get('p50_ms', '-')} | "
+            f"| `{display_name}` | {info.get('size_mb', '-')} | {info.get('p50_ms', '-')} | "
             f"{info.get('cosine_vs_ref', '-')} | {info.get('finite', '-')} |"
         )
     return "\n".join(lines)
@@ -147,14 +168,15 @@ def prepare_huggingface_repo(
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(out)
 
+    slug = (model.config.model_name or "riea-r1-small").strip().replace(" ", "-")
     card = MODEL_CARD_TEMPLATE.format(
         model_name=model.config.model_name,
         backbone=model.config.backbone_name_or_path or "jhu-clsp/mmBERT-small",
         compression_layer=model.config.compression_layer,
         dims=model.config.matryoshka_dims,
         repo_id=repo_id,
-        evaluation_section=_format_eval_markdown(eval_summary),
-        variants_section=_format_variants_markdown(variant_report),
+        evaluation_section=_format_eval_markdown(eval_summary, model_slug=slug),
+        variants_section=_format_variants_markdown(variant_report, model_slug=slug),
     )
     (out / "README.md").write_text(card, encoding="utf-8")
     return out

@@ -75,17 +75,62 @@ def plot_efficiency_vs_quality(
 ) -> Path:
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    names = list(variant_report.keys())
-    sizes = [variant_report[n].get("size_mb", 0.0) for n in names]
-    cosines = [variant_report[n].get("cosine_vs_ref", 1.0) for n in names]
+    raw_names = list(variant_report.keys())
+    display_names = [
+        f"{n}-fp32" if n == "riea-r1-small" else n
+        for n in raw_names
+    ]
+    sizes = [float(variant_report[n].get("size_mb", 0.0)) for n in raw_names]
+    cosines = [float(variant_report[n].get("cosine_vs_ref", 1.0)) for n in raw_names]
 
-    fig, ax = plt.subplots(figsize=(7, 4.2))
-    ax.scatter(sizes, cosines, s=90)
-    for name, sx, cy in zip(names, sizes, cosines):
-        ax.annotate(name, (sx, cy), textcoords="offset points", xytext=(6, 4), fontsize=9)
+    fig, ax = plt.subplots(figsize=(8.2, 4.8))
+    palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
+    colors = [palette[i % len(palette)] for i in range(len(raw_names))]
+    ax.scatter(sizes, cosines, s=110, c=colors, edgecolors="white", linewidths=1.0, zorder=3)
+
+    # Sort by x so adjacent points get alternating vertical/horizontal label offsets.
+    order = sorted(range(len(raw_names)), key=lambda i: (sizes[i], cosines[i]))
+    offsets = [
+        (12, 12),
+        (-115, -28),
+        (12, -24),
+        (-130, 14),
+        (-110, -48),
+        (12, 24),
+    ]
+    for rank, idx in enumerate(order):
+        dx, dy = offsets[rank % len(offsets)]
+        # Keep top-row labels (cosine ~ 1.0) below y=1.0 if they'd go above the top border,
+        # and bottom-row labels (cosine < 0.25) above their dot.
+        if cosines[idx] > 0.96 and dy > 0:
+            dy = -26 - (rank % 3) * 18
+        if cosines[idx] < 0.25 and dy < 0:
+            dy = 16
+        ax.annotate(
+            display_names[idx],
+            (sizes[idx], cosines[idx]),
+            textcoords="offset points",
+            xytext=(dx, dy),
+            fontsize=8.5,
+            fontweight="medium",
+            bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#cccccc", alpha=0.92),
+            arrowprops=dict(arrowstyle="-", color="#666666", lw=0.8),
+            zorder=4,
+        )
+
+    if sizes:
+        min_s, max_s = min(sizes), max(sizes)
+        span_s = max(50.0, max_s - min_s)
+        ax.set_xlim(max(0.0, min_s - 0.14 * span_s), max_s + 0.24 * span_s)
+    if cosines:
+        min_c = min(cosines)
+        y_low = max(-0.05, min_c - 0.14) if min_c < 0.78 else 0.78
+        ax.set_ylim(y_low, 1.07)
+    else:
+        ax.set_ylim(0.0, 1.07)
+
     ax.set_xlabel("Artifact Size (MB)")
     ax.set_ylabel("Cosine Similarity vs. Reference FP32")
-    ax.set_ylim(0.8, 1.02)
     ax.set_title(title)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
