@@ -183,6 +183,11 @@ def main() -> None:
     parser.add_argument("--hf-repo-id", default=None)
     parser.add_argument("--allow-cpu", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="Offline 1-step synthetic smoke test")
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Skip training; load model from --resume-from checkpoint and run eval/export/upload only.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -210,6 +215,35 @@ def main() -> None:
         train_recs = generate_synthetic_retrieval_dataset(num_samples=16, teacher_dim=cfg.teacher_dim, seed=42)
         val_recs = generate_synthetic_retrieval_dataset(num_samples=8, teacher_dim=cfg.teacher_dim, seed=99)
         max_len = 64
+    elif args.eval_only:
+        prev_verbosity = transformers.logging.get_verbosity()
+        transformers.logging.set_verbosity_error()
+        tokenizer = AutoTokenizer.from_pretrained(cfg.backbone_name_or_path)
+        transformers.logging.set_verbosity(prev_verbosity)
+        ckpt_dir = Path(args.resume_from) if args.resume_from else None
+        if ckpt_dir is None or not ckpt_dir.exists():
+            search_roots = [out_dir]
+            if args.sync_dir:
+                search_roots.append(Path(args.sync_dir) / arm_dir)
+            for root in search_roots:
+                for st in ("stage4_mrl_qat", "stage3_long_context", "stage2_contrastive"):
+                    for sub in ("best", "latest"):
+                        cand = root / st / sub
+                        if cand.exists() and (cand / "ria_config.json").exists():
+                            ckpt_dir = cand
+                            break
+                    if ckpt_dir is not None and ckpt_dir.exists():
+                        break
+                if ckpt_dir is not None and ckpt_dir.exists():
+                    break
+        if ckpt_dir is None or not ckpt_dir.exists():
+            raise SystemExit(
+                f"ERROR: --eval-only could not find a trained checkpoint in {out_dir}. Pass --resume-from <path>."
+            )
+        model = RIAModel.from_pretrained(ckpt_dir, init_backbone=False)
+        print(f"Loaded trained checkpoint for eval/export: {ckpt_dir}", flush=True)
+        train_recs, val_recs = [], []
+        max_len = args.max_seq_length
     else:
         prev_verbosity = transformers.logging.get_verbosity()
         transformers.logging.set_verbosity_error()
@@ -224,13 +258,14 @@ def main() -> None:
             print(f"Sample query: {train_recs[0]['query'][:120]}", flush=True)
             print(f"Sample doc  : {train_recs[0]['positive'][:120]}", flush=True)
 
-    train_ds = RetrievalDataset(train_recs, commercial_only=True, teacher_cache_dir=args.teacher_cache_dir)
-    val_ds = RetrievalDataset(val_recs, commercial_only=True, teacher_cache_dir=args.teacher_cache_dir)
-
-    collator = RetrievalCollator(tokenizer, max_length=max_len)
     is_cuda = bool(hw_info["cuda_available"])
-    train_loader = build_dataloader(train_ds, args.batch_size, True, collator, is_cuda)
-    val_loader = build_dataloader(val_ds, args.batch_size, False, collator, is_cuda)
+    if not args.eval_only:
+        train_ds = RetrievalDataset(train_recs, commercial_only=True, teacher_cache_dir=args.teacher_cache_dir)
+        val_ds = RetrievalDataset(val_recs, commercial_only=True, teacher_cache_dir=args.teacher_cache_dir)
+
+        collator = RetrievalCollator(tokenizer, max_length=max_len)
+        train_loader = build_dataloader(train_ds, args.batch_size, True, collator, is_cuda)
+        val_loader = build_dataloader(val_ds, args.batch_size, False, collator, is_cuda)
 
     if args.stage == "all_pilot":
         if args.mode == "vanilla":
@@ -256,60 +291,69 @@ def main() -> None:
     stage_results: list[dict] = []
     all_epoch_history: list[dict] = []
     all_step_history: list[dict] = []
-    for idx, (stage_name, stage_epochs) in enumerate(stage_plan):
-        stage_cfg = StageConfig(
-            stage=stage_name,
-            epochs=stage_epochs,
-            lr=args.lr,
-            grad_accum_steps=1 if args.dry_run else args.grad_accum_steps,
-            use_amp_fp16=is_cuda and not args.dry_run,
-            gradient_checkpointing=is_cuda and not args.dry_run,
-            decorr_weight=0.0 if args.mode == "vanilla" else cfg.decorr_weight,
-            lexical_infonce_weight=0.0 if args.mode == "vanilla" else 0.1,
-            lexical_sparsity_weight=0.0 if args.mode == "vanilla" else cfg.lexical_sparsity_weight,
-            save_every_steps=args.save_every_steps,
-            early_stopping_patience=args.early_stopping_patience,
-        )
-        trainer = RIATrainer(
-            model=model,
-            stage_config=stage_cfg,
-            output_dir=out_dir,
-            on_checkpoint_saved=_sync_cb if args.sync_dir else None,
-        )
-        res = trainer.train(
-            train_loader,
-            val_loader=val_loader,
-            resume_from=args.resume_from if idx == 0 else None,
-        )
-        for h in res["history"]:
-            all_epoch_history.append({"stage": stage_name, **h})
-        for s in res["step_history"]:
-            all_step_history.append({"stage": stage_name, **s})
+    trainer = None
+    if not args.eval_only:
+        for idx, (stage_name, stage_epochs) in enumerate(stage_plan):
+            stage_cfg = StageConfig(
+                stage=stage_name,
+                epochs=stage_epochs,
+                lr=args.lr,
+                grad_accum_steps=1 if args.dry_run else args.grad_accum_steps,
+                use_amp_fp16=is_cuda and not args.dry_run,
+                gradient_checkpointing=is_cuda and not args.dry_run,
+                decorr_weight=0.0 if args.mode == "vanilla" else cfg.decorr_weight,
+                lexical_infonce_weight=0.0 if args.mode == "vanilla" else 0.1,
+                lexical_sparsity_weight=0.0 if args.mode == "vanilla" else cfg.lexical_sparsity_weight,
+                save_every_steps=args.save_every_steps,
+                early_stopping_patience=args.early_stopping_patience,
+            )
+            trainer = RIATrainer(
+                model=model,
+                stage_config=stage_cfg,
+                output_dir=out_dir,
+                on_checkpoint_saved=_sync_cb if args.sync_dir else None,
+            )
+            res = trainer.train(
+                train_loader,
+                val_loader=val_loader,
+                resume_from=args.resume_from if idx == 0 else None,
+            )
+            for h in res["history"]:
+                all_epoch_history.append({"stage": stage_name, **h})
+            for s in res["step_history"]:
+                all_step_history.append({"stage": stage_name, **s})
 
-        last_hist = res["history"][-1] if res["history"] else {}
-        stage_results.append({
-            "stage": stage_name,
-            "epochs": stage_epochs,
-            "checkpoint_dir": res["checkpoint_dir"],
-            "best_checkpoint_dir": res["best_checkpoint_dir"],
-            "best_val_loss": res["best_val_loss"],
-            "stopped_early": res["stopped_early"],
-            "train_loss": last_hist.get("train_loss"),
-            "val_loss": last_hist.get("val_loss"),
-            "amp_skipped_steps": last_hist.get("amp_skipped_steps", 0),
-            "grad_scale": last_hist.get("grad_scale", 1.0),
-        })
+            last_hist = res["history"][-1] if res["history"] else {}
+            stage_results.append({
+                "stage": stage_name,
+                "epochs": stage_epochs,
+                "checkpoint_dir": res["checkpoint_dir"],
+                "best_checkpoint_dir": res["best_checkpoint_dir"],
+                "best_val_loss": res["best_val_loss"],
+                "stopped_early": res["stopped_early"],
+                "train_loss": last_hist.get("train_loss"),
+                "val_loss": last_hist.get("val_loss"),
+                "amp_skipped_steps": last_hist.get("amp_skipped_steps", 0),
+                "grad_scale": last_hist.get("grad_scale", 1.0),
+            })
 
-    (logs_dir / "train_history.json").write_text(json.dumps(all_epoch_history, indent=2), encoding="utf-8")
-    _write_history_csv(all_epoch_history, logs_dir / "train_history.csv")
-    if all_step_history:
-        _write_history_csv(all_step_history, logs_dir / "step_history.csv")
-    plot_training_curves(all_epoch_history, plots_dir / "training_curves.png")
+        (logs_dir / "train_history.json").write_text(json.dumps(all_epoch_history, indent=2), encoding="utf-8")
+        _write_history_csv(all_epoch_history, logs_dir / "train_history.csv")
+        if all_step_history:
+            _write_history_csv(all_step_history, logs_dir / "step_history.csv")
+        plot_training_curves(all_epoch_history, plots_dir / "training_curves.png")
 
     peak_vram_mb = (
         torch.cuda.max_memory_allocated() / (1024.0 * 1024.0) if torch.cuda.is_available() else 0.0
     )
-    final_stage = stage_results[-1]
+    final_stage = stage_results[-1] if stage_results else {
+        "checkpoint_dir": str(ckpt_dir),
+        "best_checkpoint_dir": str(ckpt_dir),
+        "best_val_loss": None,
+        "train_loss": None,
+        "val_loss": None,
+        "grad_scale": 1.0,
+    }
     summary: dict = {
         "mode": args.mode,
         "variant": args.variant,
@@ -329,14 +373,16 @@ def main() -> None:
     if args.eval_nanobeir and not args.dry_run:
         # Free training optimizer/grad state before evaluation to reclaim VRAM.
         import gc
-        trainer_device = str(trainer.device)
-        del trainer  # release optimizer, AMP scaler, grad buffers
+        eval_device = str(trainer.device) if trainer is not None else ("cuda" if is_cuda else "cpu")
+        if trainer is not None:
+            del trainer  # release optimizer, AMP scaler, grad buffers
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+        model.to(eval_device)
         model.eval()
-        embedder = RIAEmbedder(model, tokenizer, device=trainer_device)
+        embedder = RIAEmbedder(model, tokenizer, device=eval_device)
         per_sub = {}
         for sub in ALL_NANOBEIR_SUBSETS:
             q, c, qr = load_nanobeir_subset(sub)
