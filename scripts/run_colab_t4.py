@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import os
 from pathlib import Path
 import platform
@@ -185,6 +186,11 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Offline 1-step synthetic smoke test")
     args = parser.parse_args()
 
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
     hw_info = verify_t4_or_abort(allow_cpu=args.allow_cpu, dry_run=args.dry_run)
     t_start = time.perf_counter()
 
@@ -206,10 +212,18 @@ def main() -> None:
         val_recs = generate_synthetic_retrieval_dataset(num_samples=8, teacher_dim=cfg.teacher_dim, seed=99)
         max_len = 64
     else:
+        prev_verbosity = transformers.logging.get_verbosity()
+        transformers.logging.set_verbosity_error()
         tokenizer = AutoTokenizer.from_pretrained(cfg.backbone_name_or_path)
         model = RIAModel(cfg, init_from_pretrained=True)
+        transformers.logging.set_verbosity(prev_verbosity)
+        print(f"Loaded backbone: {cfg.backbone_name_or_path} ({cfg.model_name})", flush=True)
         train_recs, val_recs = load_pilot_records(Path(args.data_dir), max_samples=args.max_samples)
         max_len = args.max_seq_length
+        print(f"Dataset loaded: {len(train_recs)} train pairs, {len(val_recs)} val pairs", flush=True)
+        if train_recs:
+            print(f"Sample query: {train_recs[0]['query'][:120]}", flush=True)
+            print(f"Sample doc  : {train_recs[0]['positive'][:120]}", flush=True)
 
     train_ds = RetrievalDataset(train_recs, commercial_only=True, teacher_cache_dir=args.teacher_cache_dir)
     val_ds = RetrievalDataset(val_recs, commercial_only=True, teacher_cache_dir=args.teacher_cache_dir)

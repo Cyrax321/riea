@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from ria.losses.contrastive import InfoNCELoss, LexicalInfoNCELoss
 from ria.losses.distillation import EmbeddingAlignmentLoss, ScoreMatrixKLLoss
@@ -369,6 +370,11 @@ class RIATrainer:
 
         self.model.train()
         optimizer.zero_grad(set_to_none=True)
+        print(
+            f"[{self.cfg.stage}] Starting training: epochs={self.cfg.epochs}, "
+            f"batches/epoch={len(train_loader)}, accum={accum}, total_opt_steps={total_steps}",
+            flush=True,
+        )
 
         for epoch in range(start_epoch, self.cfg.epochs):
             epoch_loss_gpu = torch.zeros((), device=self.device, dtype=torch.float32)
@@ -378,7 +384,13 @@ class RIATrainer:
             window_samples = 0
             t_window = time.perf_counter()
 
-            for step, batch in enumerate(train_loader):
+            pbar = tqdm(
+                enumerate(train_loader),
+                total=len(train_loader),
+                desc=f"{self.cfg.stage} ep {epoch + 1}/{self.cfg.epochs}",
+                dynamic_ncols=True,
+            )
+            for step, batch in pbar:
                 if epoch == start_epoch and step <= resume_batch_idx:
                     continue
 
@@ -428,6 +440,12 @@ class RIATrainer:
                             "vram_mb": vram_mb,
                         }
                         step_history.append(step_rec)
+                        pbar.set_postfix(
+                            loss=f"{avg_win_loss:.4f}",
+                            lr=f"{lr_now:.1e}",
+                            sps=f"{step_rec['samples_per_sec']:.1f}",
+                            vram=f"{vram_mb:.0f}MB",
+                        )
                         logger.info(
                             "step=%d loss=%.4f lr=%.2e sps=%.1f vram=%.0fMB",
                             global_step,
