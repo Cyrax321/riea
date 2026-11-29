@@ -37,26 +37,41 @@ def plot_training_curves(
     return out
 
 
+def _format_mode_display_name(mode: str, model_slug: str = "riea-r1-small") -> str:
+    """Format internal eval mode keys like dense_fp32_384d_rho1.0 with real model names."""
+    if mode.startswith("dense_"):
+        parts = mode.split("_")
+        if len(parts) == 4:
+            _, prec, dim, rho = parts
+            return f"{model_slug}-{prec} ({dim}, {rho.replace('rho', 'rho=')})"
+    if mode.startswith("hybrid_"):
+        dim = mode.split("_", 1)[1]
+        return f"{model_slug}-hybrid ({dim})"
+    return mode
+
+
 def plot_benchmark_comparison(
     model_scores: dict[str, dict[str, float]],
     out_path: str | Path,
     title: str = "NanoBEIR-en Retrieval Comparison",
+    model_slug: str = "riea-r1-small",
 ) -> Path:
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    names = list(model_scores.keys())
-    ndcgs = [model_scores[n].get("ndcg@10", 0.0) for n in names]
-    recalls = [model_scores[n].get("recall@10", 0.0) for n in names]
-    mrrs = [model_scores[n].get("mrr@10", 0.0) for n in names]
+    raw_names = list(model_scores.keys())
+    names = [_format_mode_display_name(n, model_slug=model_slug) for n in raw_names]
+    ndcgs = [model_scores[n].get("ndcg@10", 0.0) for n in raw_names]
+    recalls = [model_scores[n].get("recall@10", 0.0) for n in raw_names]
+    mrrs = [model_scores[n].get("mrr@10", 0.0) for n in raw_names]
 
-    x = list(range(len(names)))
+    x = list(range(len(raw_names)))
     w = 0.25
-    fig, ax = plt.subplots(figsize=(8, 4.5))
+    fig, ax = plt.subplots(figsize=(10.5, 5.2))
     ax.bar([i - w for i in x], ndcgs, width=w, label="NDCG@10")
     ax.bar(x, recalls, width=w, label="Recall@10")
     ax.bar([i + w for i in x], mrrs, width=w, label="MRR@10")
     ax.set_xticks(x)
-    ax.set_xticklabels(names, rotation=15, ha="right")
+    ax.set_xticklabels(names, rotation=26, ha="right", fontsize=8.5)
     ax.set_ylim(0.0, 1.0)
     ax.set_ylabel("Score")
     ax.set_title(title)
