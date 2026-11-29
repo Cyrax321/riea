@@ -179,6 +179,7 @@ def main() -> None:
     parser.add_argument("--sync-dir", default=None, help="Optional remote persistence dir (e.g. Drive)")
     parser.add_argument("--resume-from", default=None)
     parser.add_argument("--eval-nanobeir", action="store_true")
+    parser.add_argument("--max-docs", type=int, default=None, help="Optional cap on corpus docs per NanoBEIR subset (for fast CPU eval)")
     parser.add_argument("--export-variants", action="store_true")
     parser.add_argument("--hf-repo-id", default=None)
     parser.add_argument("--allow-cpu", action="store_true")
@@ -384,11 +385,16 @@ def main() -> None:
         model.eval()
         embedder = RIAEmbedder(model, tokenizer, device=eval_device)
         per_sub = {}
-        for sub in ALL_NANOBEIR_SUBSETS:
-            q, c, qr = load_nanobeir_subset(sub)
+        total_subs = len(ALL_NANOBEIR_SUBSETS)
+        for sub_idx, sub in enumerate(ALL_NANOBEIR_SUBSETS, 1):
+            t_sub = time.perf_counter()
+            q, c, qr = load_nanobeir_subset(sub, max_docs=args.max_docs)
+            print(f"[{sub_idx}/{total_subs}] Evaluating {sub} ({len(q)} queries, {len(c)} docs) on {eval_device}...", flush=True)
             per_sub[sub] = evaluate_subset_modes(
                 embedder, q, c, qr, dims=[cfg.hidden_size, 128] if args.mode == "riea" else [cfg.hidden_size]
             )
+            ndcg = per_sub[sub].get(f"dense_fp32_{cfg.hidden_size}d_rho1.0", {}).get("NDCG@10", 0.0)
+            print(f"    -> {sub} done in {time.perf_counter() - t_sub:.1f}s | NDCG@10={ndcg:.4f}", flush=True)
         macro = summarize_across_subsets(per_sub)
         summary["nanobeir_macro"] = macro
         (eval_dir / "nanobeir_report.json").write_text(json.dumps(macro, indent=2), encoding="utf-8")

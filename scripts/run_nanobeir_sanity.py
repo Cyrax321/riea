@@ -14,6 +14,7 @@ import time
 from datasets import load_dataset
 import torch
 import torch.nn.functional as F
+from tqdm.auto import tqdm
 from transformers import AutoModel, AutoTokenizer
 
 from ria.data.collator import HashTokenizer
@@ -180,76 +181,92 @@ def evaluate_subset_modes(
     is_ria = isinstance(embedder, RIAEmbedder)
     precs = ["fp32", "int8", "binary"] if eval_quantized_and_compressed else ["fp32"]
 
-    for dim in dims:
-        for prec in precs:
-            q_vecs = embedder.encode_query(q_texts, output_dim=dim, precision=prec)
+    if is_ria:
+        has_lexical = getattr(embedder.model.encoder, "lexical_head", None) is not None
+        eval_max_len = min(512, embedder.max_length)
+        batch_sz = 32
+
+        def _encode_base(texts_list: list[str], compression_ratio: float, want_lex: bool, desc: str):
+            embs: list[torch.Tensor] = []
+            lex_list: list[dict[int, float]] = []
+            with torch.no_grad():
+                for start in tqdm(range(0, len(texts_list), batch_sz), desc=desc, leave=False):
+                    chunk = texts_list[start : start + batch_sz]
+                    tok = embedder.tokenizer(
+                        chunk, padding=True, truncation=True, max_length=eval_max_len, return_tensors="pt"
+                    )
+                    out = embedder.model(
+                        tok["input_ids"].to(embedder.device),
+                        tok["attention_mask"].to(embedder.device),
+                        compression_ratio=compression_ratio,
+                        output_dim=None,
+                        precision="fp32",
+                        return_lexical=want_lex,
+                    )
+                    embs.append(out["base_embeddings"].cpu())
+                    if want_lex and "lexical_weights" in out:
+                        lex_list.extend(out["lexical_weights"])
+                    del tok, out
+                    if hasattr(torch.cuda, "empty_cache"):
+                        torch.cuda.empty_cache()
+            return torch.cat(embs, dim=0), lex_list
+
+        # 1. Single forward pass for queries and corpus at rho=1.0 (+ lexical if present)
+        q_base, q_lex = _encode_base(q_texts, 1.0, has_lexical, "queries")
+        t0 = time.perf_counter()
+        c_base, c_lex = _encode_base(c_texts, 1.0, has_lexical, "corpus rho=1.0")
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0 / max(1, len(c_texts)))
+
+        # 2. Slice & quantize in-memory across all (dim, prec) combinations
+        for dim in dims:
+            q_fp32 = embedder.model.matryoshka.slice_and_normalize(q_base, dim)
+            c_fp32 = embedder.model.matryoshka.slice_and_normalize(c_base, dim)
+            for prec in precs:
+                q_vecs = embedder.model.quantizer(q_fp32, precision=prec)
+                c_vecs = embedder.model.quantizer(c_fp32, precision=prec)
+                scores = embedder.similarity(q_vecs, c_vecs)
+                top = torch.topk(scores, k=min(10, len(c_ids)), dim=1).indices.tolist()
+                rankings = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top)}
+                results[f"dense_{prec}_{dim}d_rho1.0"] = evaluate_retrieval_suite(rankings, qrels)
+
+        # 3. Single forward pass for rho=0.5 compressed corpus, then slice all dims
+        if eval_quantized_and_compressed:
             t0 = time.perf_counter()
-            c_vecs = embedder.encode_documents(
-                c_texts, output_dim=dim, compression_ratio=1.0, precision=prec
-            )
-            dt = (time.perf_counter() - t0) * 1000.0 / max(1, len(c_texts))
-            latencies_ms.append(dt)
+            c_comp_base, _ = _encode_base(c_texts, 0.5, False, "corpus rho=0.5")
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0 / max(1, len(c_texts)))
+            for dim in dims:
+                q_fp32 = embedder.model.matryoshka.slice_and_normalize(q_base, dim)
+                c_comp = embedder.model.matryoshka.slice_and_normalize(c_comp_base, dim)
+                scores_comp = embedder.similarity(q_fp32, c_comp)
+                top_comp = torch.topk(scores_comp, k=min(10, len(c_ids)), dim=1).indices.tolist()
+                rankings_comp = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top_comp)}
+                results[f"dense_fp32_{dim}d_rho0.5"] = evaluate_retrieval_suite(rankings_comp, qrels)
 
-            scores = embedder.similarity(q_vecs, c_vecs)
-            top = torch.topk(scores, k=min(10, len(c_ids)), dim=1).indices.tolist()
-            rankings = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top)}
-            results[f"dense_{prec}_{dim}d_rho1.0"] = evaluate_retrieval_suite(rankings, qrels)
-
-        if is_ria and eval_quantized_and_compressed:
-            q_vecs = embedder.encode_query(q_texts, output_dim=dim, precision="fp32")
-            c_comp = embedder.encode_documents(
-                c_texts, output_dim=dim, compression_ratio=0.5, precision="fp32"
-            )
-            scores_comp = embedder.similarity(q_vecs, c_comp)
-            top_comp = torch.topk(scores_comp, k=min(10, len(c_ids)), dim=1).indices.tolist()
-            rankings_comp = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top_comp)}
-            results[f"dense_fp32_{dim}d_rho0.5"] = evaluate_retrieval_suite(rankings_comp, qrels)
-
-    if is_ria and getattr(embedder.model.encoder, "lexical_head", None) is not None:
-        _LEX_BATCH = 64  # process corpus in chunks to avoid CUDA OOM on large subsets
-        with torch.no_grad():
-            # --- queries (small, always fit) ---
-            q_tok = embedder.tokenizer(
-                q_texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
-            )
-            q_out = embedder.model(
-                q_tok["input_ids"].to(embedder.device),
-                q_tok["attention_mask"].to(embedder.device),
-                output_dim=dims[0],
-                return_lexical=True,
-            )
-            q_embs_cpu = q_out["embeddings"].cpu()
-            q_lex = q_out["lexical_weights"]  # list[dict] – already on CPU
-
-            # --- corpus in batches ---
-            c_embs_chunks: list[torch.Tensor] = []
-            c_lex_chunks: list[list] = []
-            for start in range(0, len(c_texts), _LEX_BATCH):
-                chunk = c_texts[start : start + _LEX_BATCH]
-                c_tok = embedder.tokenizer(
-                    chunk, padding=True, truncation=True, max_length=256, return_tensors="pt"
-                )
-                c_out = embedder.model(
-                    c_tok["input_ids"].to(embedder.device),
-                    c_tok["attention_mask"].to(embedder.device),
-                    output_dim=dims[0],
-                    return_lexical=True,
-                )
-                c_embs_chunks.append(c_out["embeddings"].cpu())
-                c_lex_chunks.extend(c_out["lexical_weights"])
-                # free intermediate GPU tensors immediately
-                del c_tok, c_out
-                if hasattr(torch.cuda, "empty_cache"):
-                    torch.cuda.empty_cache()
-
-            c_embs_cpu = torch.cat(c_embs_chunks, dim=0)  # [N_corpus, D]
-
-            s_dense = embedder.similarity(q_embs_cpu, c_embs_cpu)
-            s_lex = _lexical_score_matrix(q_lex, c_lex_chunks)
+        # 4. Hybrid dense + lexical using already-computed embeddings & lexical weights
+        if has_lexical and q_lex and c_lex:
+            q_hyb = embedder.model.matryoshka.slice_and_normalize(q_base, dims[0])
+            c_hyb = embedder.model.matryoshka.slice_and_normalize(c_base, dims[0])
+            s_dense = embedder.similarity(q_hyb, c_hyb)
+            s_lex = _lexical_score_matrix(q_lex, c_lex)
             s_hyb = hybrid_alpha * s_dense + (1.0 - hybrid_alpha) * s_lex
             top_h = torch.topk(s_hyb, k=min(10, len(c_ids)), dim=1).indices.tolist()
             rankings_h = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top_h)}
             results[f"hybrid_{dims[0]}d"] = evaluate_retrieval_suite(rankings_h, qrels)
+    else:
+        for dim in dims:
+            for prec in precs:
+                q_vecs = embedder.encode_query(q_texts, output_dim=dim, precision=prec)
+                t0 = time.perf_counter()
+                c_vecs = embedder.encode_documents(
+                    c_texts, output_dim=dim, compression_ratio=1.0, precision=prec
+                )
+                dt = (time.perf_counter() - t0) * 1000.0 / max(1, len(c_texts))
+                latencies_ms.append(dt)
+
+                scores = embedder.similarity(q_vecs, c_vecs)
+                top = torch.topk(scores, k=min(10, len(c_ids)), dim=1).indices.tolist()
+                rankings = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top)}
+                results[f"dense_{prec}_{dim}d_rho1.0"] = evaluate_retrieval_suite(rankings, qrels)
 
     results["_efficiency"] = {
         "p50_ms_per_doc": float(sorted(latencies_ms)[len(latencies_ms) // 2]),
