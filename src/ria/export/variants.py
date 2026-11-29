@@ -65,7 +65,7 @@ def export_and_verify_variants(
     model_slug = (model_cpu.config.model_name or "riea-r1-small").strip().replace(" ", "-")
     report: dict[str, dict[str, Any]] = {}
     ref_loaded = RIAModel.from_pretrained(ref_dir, init_backbone=False, map_location="cpu").eval()
-    report[f"{model_slug}-fp32"] = {
+    report[model_slug] = {
         "path": str(ref_dir),
         "size_mb": round(directory_size_mb(ref_dir), 3),
         "p50_ms": round(_cpu_latency_ms(lambda: ref_loaded.encode_raw(input_ids, attention_mask)), 3),

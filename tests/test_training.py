@@ -107,7 +107,8 @@ def test_variants_export_and_plotting(tmp_path):
 
     report = export_and_verify_variants(model, tok, tmp_path / "variants", seq_len=16)
     slug = cfg.model_name
-    for suffix in ("fp32", "fp16", "onnx-fp32", "onnx-int8"):
+    assert slug in report and report[slug]["finite"] is True and report[slug]["size_mb"] > 0
+    for suffix in ("fp16", "onnx-fp32", "onnx-int8"):
         k = f"{slug}-{suffix}"
         assert k in report
         assert report[k]["finite"] is True
