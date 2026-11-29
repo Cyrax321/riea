@@ -206,12 +206,11 @@ def evaluate_subset_modes(
             results[f"dense_fp32_{dim}d_rho0.5"] = evaluate_retrieval_suite(rankings_comp, qrels)
 
     if is_ria and getattr(embedder.model.encoder, "lexical_head", None) is not None:
+        _LEX_BATCH = 64  # process corpus in chunks to avoid CUDA OOM on large subsets
         with torch.no_grad():
+            # --- queries (small, always fit) ---
             q_tok = embedder.tokenizer(
                 q_texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
-            )
-            c_tok = embedder.tokenizer(
-                c_texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
             )
             q_out = embedder.model(
                 q_tok["input_ids"].to(embedder.device),
@@ -219,14 +218,34 @@ def evaluate_subset_modes(
                 output_dim=dims[0],
                 return_lexical=True,
             )
-            c_out = embedder.model(
-                c_tok["input_ids"].to(embedder.device),
-                c_tok["attention_mask"].to(embedder.device),
-                output_dim=dims[0],
-                return_lexical=True,
-            )
-            s_dense = embedder.similarity(q_out["embeddings"].cpu(), c_out["embeddings"].cpu())
-            s_lex = _lexical_score_matrix(q_out["lexical_weights"], c_out["lexical_weights"])
+            q_embs_cpu = q_out["embeddings"].cpu()
+            q_lex = q_out["lexical_weights"]  # list[dict] – already on CPU
+
+            # --- corpus in batches ---
+            c_embs_chunks: list[torch.Tensor] = []
+            c_lex_chunks: list[list] = []
+            for start in range(0, len(c_texts), _LEX_BATCH):
+                chunk = c_texts[start : start + _LEX_BATCH]
+                c_tok = embedder.tokenizer(
+                    chunk, padding=True, truncation=True, max_length=256, return_tensors="pt"
+                )
+                c_out = embedder.model(
+                    c_tok["input_ids"].to(embedder.device),
+                    c_tok["attention_mask"].to(embedder.device),
+                    output_dim=dims[0],
+                    return_lexical=True,
+                )
+                c_embs_chunks.append(c_out["embeddings"].cpu())
+                c_lex_chunks.extend(c_out["lexical_weights"])
+                # free intermediate GPU tensors immediately
+                del c_tok, c_out
+                if hasattr(torch.cuda, "empty_cache"):
+                    torch.cuda.empty_cache()
+
+            c_embs_cpu = torch.cat(c_embs_chunks, dim=0)  # [N_corpus, D]
+
+            s_dense = embedder.similarity(q_embs_cpu, c_embs_cpu)
+            s_lex = _lexical_score_matrix(q_lex, c_lex_chunks)
             s_hyb = hybrid_alpha * s_dense + (1.0 - hybrid_alpha) * s_lex
             top_h = torch.topk(s_hyb, k=min(10, len(c_ids)), dim=1).indices.tolist()
             rankings_h = {qid: [c_ids[i] for i in row] for qid, row in zip(q_ids, top_h)}

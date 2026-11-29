@@ -327,7 +327,16 @@ def main() -> None:
     }
 
     if args.eval_nanobeir and not args.dry_run:
-        embedder = RIAEmbedder(model, tokenizer, device=str(trainer.device))
+        # Free training optimizer/grad state before evaluation to reclaim VRAM.
+        import gc
+        trainer_device = str(trainer.device)
+        del trainer  # release optimizer, AMP scaler, grad buffers
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        model.eval()
+        embedder = RIAEmbedder(model, tokenizer, device=trainer_device)
         per_sub = {}
         for sub in ALL_NANOBEIR_SUBSETS:
             q, c, qr = load_nanobeir_subset(sub)
