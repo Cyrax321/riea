@@ -77,6 +77,36 @@ Released under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
 def _format_eval_markdown(eval_summary: dict[str, Any] | None) -> str:
     if not eval_summary:
         return "*Pending evaluation report (`evaluation/eval_report.json`).*"
+    # If nested dict of {mode: {metric: float}} (e.g. NanoBEIR macro summary), render a multi-column table.
+    metric_rows = {
+        k: v for k, v in eval_summary.items()
+        if isinstance(v, dict) and k != "_efficiency" and any(isinstance(m, (int, float)) for m in v.values())
+    }
+    if metric_rows:
+        cols: list[str] = []
+        for v in metric_rows.values():
+            for m in v.keys():
+                if m not in cols:
+                    cols.append(m)
+        header = "| Mode | " + " | ".join(cols) + " |"
+        sep = "| :--- | " + " | ".join([":---:"] * len(cols)) + " |"
+        lines = [header, sep]
+        for mode, metrics in metric_rows.items():
+            vals = " | ".join(
+                f"{metrics[c]:.4f}" if isinstance(metrics.get(c), (int, float)) else "-"
+                for c in cols
+            )
+            lines.append(f"| `{mode}` | {vals} |")
+        eff = eval_summary.get("_efficiency")
+        if isinstance(eff, dict) and eff:
+            eff_str = ", ".join(
+                f"`{k}`: `{v:.2f}`" if isinstance(v, float) else f"`{k}`: `{v}`"
+                for k, v in eff.items()
+            )
+            lines.append("")
+            lines.append(f"**Efficiency:** {eff_str}")
+        return "\n".join(lines)
+
     lines = ["| Metric / Split | Value |", "| :--- | :--- |"]
     for k, v in eval_summary.items():
         if isinstance(v, float):
@@ -182,6 +212,23 @@ def assemble_release_bundle(
 
     if Path(license_path).exists():
         shutil.copy2(license_path, root / "LICENSE")
+
+    # Embed any generated charts directly into README.md so they render on Hugging Face.
+    plots_out = root / "plots"
+    if plots_out.exists():
+        pngs = sorted(plots_out.glob("*.png"))
+        if pngs:
+            chart_lines = ["", "## 7. Training & Benchmark Diagrams", ""]
+            for png in pngs:
+                title = png.stem.replace("_", " ").title()
+                chart_lines.append(f"### {title}")
+                chart_lines.append(f"![{title}](plots/{png.name})")
+                chart_lines.append("")
+            readme_path = root / "README.md"
+            readme_path.write_text(
+                readme_path.read_text(encoding="utf-8") + "\n".join(chart_lines),
+                encoding="utf-8",
+            )
 
     return root
 
