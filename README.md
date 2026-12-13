@@ -104,16 +104,36 @@ Evaluated locally on Apple Silicon MPS across `NanoSciFact` and `NanoNFCorpus` (
 ### Installation
 
 ```bash
-uv venv .venv && source .venv/bin/activate
+git clone https://github.com/Cyrax321/riea.git
+cd riea
+uv venv .venv && source .venv/bin/activate   # macOS/Linux; on Windows: .venv\Scripts\activate
 uv pip install -e ".[onnx,dev]"
 ```
 
-### Inference API
+On any machine with Python 3.10+ and PyPI access this works the same way
+(CPU is enough; CUDA/MPS are picked up automatically by PyTorch).
+No GPU is required to run inference — the model is CPU-first.
+
+### Run the published model (any device, ~2 minutes)
+
+The published checkpoint lives at
+[Hugging Face `Cyrax321/riea-r1-small`](https://huggingface.co/Cyrax321/riea-r1-small).
+`RIAEmbedder.from_pretrained` loads a **local directory**, so download
+the repo files first:
+
+```python
+from huggingface_hub import snapshot_download
+
+model_dir = snapshot_download("Cyrax321/riea-r1-small")
+print(model_dir)  # local path containing ria_config.json + model.safetensors
+```
+
+then:
 
 ```python
 from ria import RIAEmbedder
 
-model = RIAEmbedder.from_pretrained("path/to/riea-r1-small")
+model = RIAEmbedder.from_pretrained(model_dir, device="cpu")  # "cuda" / "mps" also work
 
 query_vec = model.encode_query(
     "How does adaptive token compression work?",
@@ -129,7 +149,18 @@ doc_vecs = model.encode_documents(
     precision="int8",
 )
 scores = model.similarity(query_vec, doc_vecs)
+print(scores)
 ```
+
+> **Use the Python API above for retrieval.** The standalone ONNX export
+> (`onnx/riea-r1-small-fp32.onnx`) only contains the encoder graph — it
+> does not include `MS-SWP` pooling, the projection head, or Matryoshka
+> slicing. Independent BEIR evaluation of the bare ONNX export with
+> mean-pooling scored far below the published numbers (SciFact
+> nDCG@10 0.094, NFCorpus nDCG@10 0.071, full-corpus retrieval), which
+> is expected because the pooling/projection stages are missing from
+> that graph. The full `RIAEmbedder` path above is the supported way
+> to reproduce the NanoBEIR results in Section 4.
 
 ### Colab T4 (16 GB VRAM) A/B Pilot & Verification
 
