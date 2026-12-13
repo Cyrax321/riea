@@ -125,10 +125,12 @@ the repo files first:
 from huggingface_hub import snapshot_download
 
 model_dir = snapshot_download("Cyrax321/riea-r1-small")
-print(model_dir)  # local path containing ria_config.json + model.safetensors
+print(model_dir)  # local path; ria_config.json + model.safetensors are at the repo root
 ```
 
-then:
+then (note: the snapshot also contains duplicate copies under
+`model/` and `checkpoints/best/` — always load from the root via
+`model_dir` itself, not those subfolders):
 
 ```python
 from ria import RIAEmbedder
